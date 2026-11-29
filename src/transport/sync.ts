@@ -41,10 +41,15 @@ const SYNC_REPLY_MIN_INTERVAL_MS = 1500;
 const STATE_MIN_INTERVAL_MS = 1500;
 const STATE_REQUEST_MIN_INTERVAL_MS = 300;
 const STALE_PEER_STATE_MS = 800;
+const CONFIRM_AFTER_UPDATE_MS = 2000;
 const CHUNK_PAYLOAD_BYTES = MAX_BLOB_BYTES - 400;
 const MAX_REASSEMBLY_BYTES = 8 * 1024 * 1024;
 const REASSEMBLY_TTL_MS = 30_000;
 const REMOTE = Symbol("remote");
+/** Rate limits and ages inside this file are measured on the monotonic
+ *  clock. They are about elapsed time, and must not move when the wall clock
+ *  is adjusted (or, in tests, frozen). */
+const mono = (): number => performance.now();
 
 export interface SyncOpts {
   room: Room;
@@ -84,6 +89,7 @@ export class RoomSync {
   private heartbeat: NodeJS.Timeout | null = null;
   private updateTimer: NodeJS.Timeout | null = null;
   private stateTimer: NodeJS.Timeout | null = null;
+  private confirmTimer: NodeJS.Timeout | null = null;
   private pendingUpdates: Uint8Array[] = [];
   private lastStateSentMs = 0;
   private readonly lastSyncReplyMs = new Map<string, number>();
@@ -176,6 +182,7 @@ export class RoomSync {
     if (this.heartbeat) clearInterval(this.heartbeat);
     if (this.updateTimer) clearTimeout(this.updateTimer);
     if (this.stateTimer) clearTimeout(this.stateTimer);
+    if (this.confirmTimer) clearTimeout(this.confirmTimer);
     for (const t of this.replyTimers.values()) clearTimeout(t);
     this.replyTimers.clear();
     for (const done of [...this.syncWaiters]) done();
@@ -245,13 +252,27 @@ export class RoomSync {
     const merged = this.pendingUpdates.length === 1 ? this.pendingUpdates[0] : Y.mergeUpdates(this.pendingUpdates);
     this.pendingUpdates = [];
     this.send(this.frame(T_UPDATE, (enc) => encoding.writeVarUint8Array(enc, merged)));
+    this.scheduleConfirmation();
+  }
+
+  /** An update can be lost on the way. Waiting for the next heartbeat to
+   *  notice would leave a file hold unknown to a teammate for up to twenty
+   *  seconds, so shortly after a burst of changes we announce our state once
+   *  more. A peer that got everything ignores it. One that did not asks. */
+  private scheduleConfirmation(): void {
+    if (this.confirmTimer || this.stopped) return;
+    this.confirmTimer = setTimeout(() => {
+      this.confirmTimer = null;
+      this.sendState(false);
+    }, CONFIRM_AFTER_UPDATE_MS);
+    this.confirmTimer.unref?.();
   }
 
   /** Announce our state vector. `force` bypasses the rate limit, for the
    *  heartbeat and for a fresh connection. */
   private sendState(force = false, minIntervalMs = STATE_MIN_INTERVAL_MS): void {
     if (this.stopped) return;
-    const t = this.now();
+    const t = mono();
     const wait = minIntervalMs - (t - this.lastStateSentMs);
     if (!force && wait > 0) {
       if (!this.stateTimer) {
@@ -370,7 +391,7 @@ export class RoomSync {
    *  next STATE cancels the rest instead of everyone sending the same data. */
   private scheduleSyncReply(to: string): void {
     if (this.replyTimers.has(to)) return;
-    const t = this.now();
+    const t = mono();
     const since = t - (this.lastSyncReplyMs.get(to) ?? 0);
     const delay = Math.max(0, SYNC_REPLY_MIN_INTERVAL_MS - since) + Math.floor(Math.random() * 250);
     const timer = setTimeout(() => {
@@ -390,7 +411,7 @@ export class RoomSync {
       const diff = Y.encodeStateAsUpdate(this.room.doc, sv);
       // An update that carries nothing is two zero bytes.
       if (diff.length <= 2) return;
-      this.lastSyncReplyMs.set(to, this.now());
+      this.lastSyncReplyMs.set(to, mono());
       this.send(
         this.frame(T_SYNC, (enc) => {
           encoding.writeVarString(enc, to);
@@ -415,7 +436,7 @@ export class RoomSync {
     let p = this.partials.get(id);
     if (!p) {
       if (this.partials.size > 64) return null;
-      p = { parts: new Array<Uint8Array | undefined>(total), have: 0, bytes: 0, at: this.now() };
+      p = { parts: new Array<Uint8Array | undefined>(total), have: 0, bytes: 0, at: mono() };
       this.partials.set(id, p);
     }
     if (p.parts.length !== total || p.parts[index]) return null;
@@ -438,7 +459,7 @@ export class RoomSync {
   }
 
   private expirePartials(): void {
-    const t = this.now();
+    const t = mono();
     for (const [id, p] of this.partials) {
       if (t - p.at > REASSEMBLY_TTL_MS) this.partials.delete(id);
     }

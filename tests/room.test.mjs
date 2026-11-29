@@ -505,6 +505,23 @@ test("sync: peers converge even when most messages are dropped", async () => {
   await w.close();
 });
 
+test("sync: a single lost update is repaired within seconds, not at the next heartbeat", async () => {
+  // Heartbeats are a minute apart here, so only the follow-up announcement
+  // can explain a quick recovery.
+  const w = world({ heartbeatMs: 60_000 });
+  const [a, b] = await linked(w, "connor", "ryan");
+  w.hub.lossRate = 1;
+  assert.equal(a.room.tryAcquire([K("lost.ts")]).ok, true);
+  await sleep(120);
+  w.hub.lossRate = 0;
+  assert.equal(b.room.view().locks.length, 0, "the update really was lost");
+  const started = Date.now();
+  await waitFor(() => b.room.view().locks.some((l) => l.path === "lost.ts"), { timeoutMs: 6000, what: "the lost hold to be repaired" });
+  assert.ok(Date.now() - started < 5000, `repair took ${Date.now() - started}ms`);
+  assert.equal(b.room.tryAcquire([K("lost.ts")]).ok, false);
+  await w.close();
+});
+
 test("sync: a peer cut off for a while catches up when it returns", async () => {
   const w = world({ heartbeatMs: 40 });
   const [a, b] = await linked(w, "connor", "ryan");
