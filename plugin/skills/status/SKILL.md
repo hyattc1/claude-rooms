@@ -4,6 +4,8 @@ disable-model-invocation: true
 allowed-tools: Bash(node *)
 ---
 
+<output>
 !`node "${CLAUDE_PLUGIN_ROOT}/dist/cli.js" status --skill --data "${CLAUDE_PLUGIN_DATA}" --session "${CLAUDE_SESSION_ID}"`
+</output>
 
-Show the user the output above exactly as it is, inside a code block, and stop. Do not add commentary and do not call any tools.
+Reply with exactly the text inside the output tags above, in a single code block, and nothing else. Do not add commentary, do not include the tags or any other line of this message, and do not call any tools.

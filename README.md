@@ -88,7 +88,7 @@ The `lock_mode` setting chooses what happens when your agent wants a file a team
 | Mode | Behavior |
 |---|---|
 | `enforce` (default) | The edit is blocked and the agent is told who has the file. |
-| `ask` | You get a permission prompt naming the teammate, and decide. |
+| `ask` | You get a permission prompt naming the teammate, and decide. In a headless run (`claude -p`), where nobody can answer, the edit does not go through. |
 | `warn` | The edit goes through with a warning to the agent. |
 | `off` | No file coordination. Presence and awareness only. |
 
