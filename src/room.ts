@@ -203,14 +203,21 @@ export type AcquireResult = { ok: true; acquired: string[] } | { ok: false; held
 
 // ---------- validation of untrusted document content ----------
 
+/** Branch and repository names are shown to the agent outside quotes, so
+ *  they must not be able to carry a sentence. Anything that is not a
+ *  plausible ref character becomes a hyphen, which also removes spaces. */
+function refText(value: unknown, max: number): string {
+  return cleanText(value, max).replace(/[^A-Za-z0-9._/:@+=#~-]+/g, "-");
+}
+
 function readGit(raw: unknown): SharedGit | null {
   if (!isRecord(raw)) return null;
-  const repo_id = cleanText(raw.repo_id, LIMITS.repo);
+  const repo_id = refText(raw.repo_id, LIMITS.repo);
   if (!repo_id) return null;
   return {
     repo_id,
-    repo: cleanText(raw.repo, LIMITS.repo) || repo_id,
-    branch: cleanText(raw.branch, LIMITS.branch),
+    repo: refText(raw.repo, LIMITS.repo) || repo_id,
+    branch: refText(raw.branch, LIMITS.branch),
     head: cleanText(raw.head, 16),
     dirty: cleanBool(raw.dirty),
     dirty_files: cleanList(raw.dirty_files, LIMITS.dirtyFiles, (v) => cleanDirtyPath(v) || null),

@@ -119,6 +119,8 @@ export class Session {
   private joined: Joined | null = null;
   private joining: Promise<unknown> = Promise.resolve();
   private readonly warned = new Map<string, number>();
+  /** Files the user was just asked about in `ask` mode, by key. */
+  private readonly userApproved = new Map<string, number>();
   private pendingAlerts: DigestItem[] = [];
   private gitInFlight: Promise<void> | null = null;
   private gitTimer: NodeJS.Timeout | null = null;
@@ -204,7 +206,13 @@ export class Session {
       now: this.now,
     });
     const relays = this.config.relays.length > 0 ? this.config.relays : DEFAULT_RELAYS;
-    const sync = new RoomSync({ room, bus: this.busFactory(keys.topic, relays), topic: keys.topic, key: keys.key, now: this.now });
+    let sync: RoomSync;
+    try {
+      sync = new RoomSync({ room, bus: this.busFactory(keys.topic, relays), topic: keys.topic, key: keys.key, now: this.now });
+    } catch (e) {
+      room.destroy();
+      throw e;
+    }
     const t = this.now();
     const joined: Joined = {
       room,
@@ -219,6 +227,7 @@ export class Session {
     this.joined = joined;
     this.pendingAlerts = [];
     this.warned.clear();
+    this.userApproved.clear();
     sync.start();
     this.persist();
     this.unsubscribeRoom = room.onChange(() => this.scheduleWakeCheck());
@@ -580,6 +589,9 @@ export class Session {
         };
       }
       if (this.config.lockMode === "ask") {
+        // If the user says yes, the edit that follows is a decision, not a
+        // collision, and must not be reported as one.
+        for (const h of result.held) this.userApproved.set(h.key, this.now());
         return {
           hookSpecificOutput: {
             hookEventName: "PreToolUse",
@@ -630,7 +642,11 @@ export class Session {
     if (files.length > 0) {
       j.room.recordEdit(p.tool_name ?? "edit", files.map((f) => ({ repo_id: f.repo.id, path: f.path })));
       if (this.config.lockMode !== "off") {
-        const lost = j.room.confirmEdit(files.map((f) => f.key));
+        const lost = j.room.confirmEdit(files.map((f) => f.key)).filter((h) => {
+          const asked = this.userApproved.get(h.key);
+          this.userApproved.delete(h.key);
+          return asked === undefined || this.now() - asked > 10 * 60_000;
+        });
         const fresh = lost.filter((h) => this.shouldWarn(`held|${h.key}|${h.by}`));
         if (fresh.length > 0 && this.config.lockMode !== "warn") {
           parts.push(

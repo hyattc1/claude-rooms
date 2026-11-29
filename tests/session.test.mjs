@@ -166,6 +166,21 @@ test("lock modes: ask pauses for the user, warn lets it through once, off does n
   }
 });
 
+test("ask mode: an edit the user approved is not then reported as a collision", async () => {
+  const { a, b, close } = await pair({ b: { options: { LOCK_MODE: "ask" } } });
+  await a.edit("src/auth.ts");
+  await sleep(120);
+  const file = [join(b.repo, "src/auth.ts")];
+  const asked = await b.hook("PreToolUse", { tool_name: "Edit", file_paths: file });
+  assert.equal(asked.hookSpecificOutput.permissionDecision, "ask");
+  // The user says yes, so the edit runs and PostToolUse fires.
+  write(b.repo, "src/auth.ts", "approved edit\n");
+  const post = await b.hook("PostToolUse", { tool_name: "Edit", file_paths: file });
+  assert.ok(!/at the same moment/.test(ctx(post)), "an approved edit is a decision, not a lost race");
+  assert.equal(b.session.room.view().locks.find((l) => l.path === "src/auth.ts").by_label, "connor", "approval does not take the hold away from its holder");
+  await close();
+});
+
 test("settings changed mid-session take effect on the next hook", async () => {
   const { a, b, close } = await pair();
   await a.edit("src/auth.ts");
@@ -390,7 +405,7 @@ test("digest: the next prompt reports what changed, once, and nothing when nothi
   await b.hook("Stop");
   await sleep(120);
   const text = ctx(await a.hook("UserPromptSubmit"));
-  assert.match(text, /^claude-rooms update since your last turn\. Quoted text below/);
+  assert.match(text, /^claude-rooms update since your last turn\. Everything below about teammates/);
   assert.match(text, /ryan is now working on "users endpoint"/);
   assert.match(text, /ryan's plan: "add GET \/users" \(1\/4 steps done\)/);
   assert.match(text, /ryan claimed src\/users\.\* for "users endpoint"/);

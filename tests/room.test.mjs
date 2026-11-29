@@ -616,7 +616,7 @@ test("trust: a hostile peer's malformed records cannot break or flood a reader",
   assert.ok(!evil.focus.includes("\n"), "multi-line injections are flattened to one line");
   assert.equal(evil.status, "idle");
   assert.deepEqual(evil.git.dirty_files, ["ok.ts"], "traversal and absolute paths are dropped");
-  assert.equal(evil.git.branch, "b ranch");
+  assert.equal(evil.git.branch, "b-ranch", "a branch name cannot carry a sentence: it is shown outside quotes");
   assert.equal(evil.plan, null);
   assert.equal(evil.territory, null);
   assert.equal(v.teammates.filter((m) => m.id.startsWith("evil")).length, 1, "unusable records are ignored");
