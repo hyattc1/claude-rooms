@@ -1,0 +1,267 @@
+import { createRequire as __roomsCreateRequire } from "node:module";
+const require = __roomsCreateRequire(import.meta.url);
+
+// src/hook.ts
+import { readFileSync as readFileSync2 } from "node:fs";
+
+// src/config.ts
+var OPTION_KEYS = ["ACTOR_NAME", "SHARE_PROMPTS", "LOCK_MODE", "LOCK_TTL_MINUTES", "ROOM_CODE_LENGTH", "RELAYS", "WAKE_WHEN_IDLE"];
+function clean(v) {
+  if (v == null) return "";
+  const s = String(v).trim();
+  if (!s || s.includes("${user_config.")) return "";
+  return s;
+}
+function rawOptionsFromEnv(env = process.env) {
+  const out = {};
+  for (const key of OPTION_KEYS) {
+    const v = clean(env[`CLAUDE_PLUGIN_OPTION_${key}`]);
+    if (v) out[key] = v;
+  }
+  return out;
+}
+
+// src/ipc.ts
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
+import { platform, tmpdir, userInfo } from "node:os";
+import { join as join2 } from "node:path";
+
+// src/paths.ts
+import { homedir } from "node:os";
+import { join } from "node:path";
+var PLUGIN_NAME = "rooms";
+function dataDir() {
+  const env = process.env.CLAUDE_PLUGIN_DATA;
+  if (env && env.trim()) return env;
+  return join(homedir(), ".claude", "plugins", "data", `${PLUGIN_NAME}-fallback`);
+}
+function socketsDir() {
+  return join(dataDir(), "sockets");
+}
+function isSafeId(id) {
+  return typeof id === "string" && id.length > 0 && id.length <= 128 && /^[A-Za-z0-9_.-]+$/.test(id) && !id.startsWith(".");
+}
+
+// src/ipc.ts
+var IS_WINDOWS = platform() === "win32";
+var MAX_LINE_BYTES = 4 * 1024 * 1024;
+function pidManifestPath(pid) {
+  return join2(socketsDir(), `pid-${pid}.json`);
+}
+function sessionManifestPath(sessionId) {
+  if (!isSafeId(sessionId)) throw new Error("invalid session id");
+  return join2(socketsDir(), `session-${sessionId}.json`);
+}
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+function readManifest(path) {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    if (typeof parsed.socket_path !== "string" || typeof parsed.server_pid !== "number") return null;
+    return {
+      socket_path: parsed.socket_path,
+      server_pid: parsed.server_pid,
+      parent_pid: typeof parsed.parent_pid === "number" ? parsed.parent_pid : 0,
+      started_at_ms: typeof parsed.started_at_ms === "number" ? parsed.started_at_ms : 0,
+      cwd: typeof parsed.cwd === "string" ? parsed.cwd : "",
+      version: typeof parsed.version === "string" ? parsed.version : ""
+    };
+  } catch {
+    return null;
+  }
+}
+function liveManifest(path) {
+  const m = readManifest(path);
+  return m && isProcessAlive(m.server_pid) ? m : null;
+}
+function processTable() {
+  const table = /* @__PURE__ */ new Map();
+  if (IS_WINDOWS) return table;
+  try {
+    const out = execFileSync("ps", ["-A", "-o", "pid=,ppid="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1e3
+    });
+    for (const line of out.split("\n")) {
+      const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+      if (m) table.set(Number(m[1]), Number(m[2]));
+    }
+  } catch {
+  }
+  return table;
+}
+function ancestorPids(start = process.ppid, maxDepth = 12) {
+  const out = [];
+  if (Number.isInteger(start) && start > 1) out.push(start);
+  const table = processTable();
+  let cur = start;
+  for (let i = 0; i < maxDepth; i += 1) {
+    const parent = table.get(cur);
+    if (!parent || parent <= 1 || out.includes(parent)) break;
+    out.push(parent);
+    cur = parent;
+  }
+  return out;
+}
+function discoverServer(opts = {}) {
+  if (opts.sessionId && isSafeId(opts.sessionId)) {
+    const m = liveManifest(sessionManifestPath(opts.sessionId));
+    if (m) return { manifest: m, via: "session" };
+  }
+  for (const pid of [process.ppid, Number(process.env.CLAUDE_PID)]) {
+    if (!Number.isInteger(pid) || pid <= 1) continue;
+    const m = liveManifest(pidManifestPath(pid));
+    if (m) return { manifest: m, via: "ancestor" };
+  }
+  for (const pid of ancestorPids()) {
+    const m = liveManifest(pidManifestPath(pid));
+    if (m) return { manifest: m, via: "ancestor" };
+  }
+  const live = listLiveServers();
+  if (live.length === 1) return { manifest: live[0], via: "only-server" };
+  return null;
+}
+function listLiveServers() {
+  const byPid = /* @__PURE__ */ new Map();
+  let entries;
+  try {
+    entries = readdirSync(socketsDir());
+  } catch {
+    return [];
+  }
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    const m = liveManifest(join2(socketsDir(), name));
+    if (m) byPid.set(m.server_pid, m);
+  }
+  return [...byPid.values()];
+}
+var IpcError = class extends Error {
+};
+function requestOnSocket(socketPath, method, params, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const sock = createConnection(socketPath);
+    let buf = "";
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => finish(new IpcError(`timeout after ${timeoutMs}ms: ${method}`)), timeoutMs);
+    sock.setEncoding("utf8");
+    sock.once("connect", () => {
+      sock.write(JSON.stringify({ id: "1", method, params }) + "\n");
+    });
+    sock.on("data", (chunk) => {
+      buf += chunk;
+      const idx = buf.indexOf("\n");
+      if (idx === -1) return;
+      try {
+        const msg = JSON.parse(buf.slice(0, idx));
+        if (typeof msg.error === "string") finish(new IpcError(msg.error));
+        else finish(null, msg.result);
+      } catch {
+        finish(new IpcError("malformed response"));
+      }
+    });
+    sock.once("error", (e) => finish(e));
+    sock.once("close", () => finish(new IpcError("connection closed before a response")));
+  });
+}
+async function callServer(method, params, opts = {}) {
+  const found = discoverServer(opts);
+  if (!found) return null;
+  try {
+    return await requestOnSocket(found.manifest.socket_path, method, params, opts.timeoutMs ?? 2e3);
+  } catch (e) {
+    if (opts.throwOnError && e instanceof IpcError) throw e;
+    return null;
+  }
+}
+
+// src/hook.ts
+var TIMEOUT_MS = {
+  SessionStart: 8e3,
+  UserPromptSubmit: 2500,
+  PreToolUse: 2500,
+  PostToolUse: 2500,
+  Stop: 4e3,
+  Notification: 1500,
+  // Claude Code gives SessionEnd hooks about 1.5 seconds in total.
+  SessionEnd: 1200
+};
+function readStdin() {
+  try {
+    const raw = readFileSync2(0, "utf8");
+    const parsed = raw.trim() ? JSON.parse(raw) : {};
+    return typeof parsed === "object" && parsed !== null ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function str(v) {
+  return typeof v === "string" && v ? v : void 0;
+}
+function filePaths(toolInput) {
+  if (typeof toolInput !== "object" || toolInput === null) return [];
+  const t = toolInput;
+  const out = [];
+  for (const key of ["file_path", "notebook_path", "path"]) {
+    const v = t[key];
+    if (typeof v === "string" && v && !out.includes(v)) out.push(v);
+  }
+  return out;
+}
+async function wake(input) {
+  const sessionId = str(input.session_id);
+  const res = await callServer("wait_wake", { session_id: sessionId, timeout_ms: 3 * 60 * 60 * 1e3 }, { sessionId, timeoutMs: 3 * 60 * 60 * 1e3 + 5e3 });
+  if (res?.text) {
+    process.stderr.write(res.text + "\n");
+    process.exitCode = 2;
+  }
+}
+async function main() {
+  const event = process.argv[2] ?? "";
+  const input = readStdin();
+  if (event === "Wake") return wake(input);
+  const options = rawOptionsFromEnv();
+  const payload = {
+    event,
+    session_id: str(input.session_id),
+    cwd: str(input.cwd),
+    permission_mode: str(input.permission_mode),
+    source: str(input.source),
+    reason: str(input.reason),
+    tool_name: str(input.tool_name),
+    notification_type: str(input.notification_type),
+    options
+  };
+  if (event === "PreToolUse" || event === "PostToolUse") payload.file_paths = filePaths(input.tool_input);
+  if (event === "UserPromptSubmit" && /^(true|1|yes|on)$/i.test(options.SHARE_PROMPTS ?? "")) {
+    const prompt = str(input.prompt);
+    if (prompt) payload.prompt = prompt.slice(0, 2e3);
+  }
+  const output = await callServer("hook", payload, {
+    sessionId: payload.session_id,
+    timeoutMs: TIMEOUT_MS[event] ?? 2e3
+  });
+  if (output && typeof output === "object") process.stdout.write(JSON.stringify(output) + "\n");
+}
+main().catch(() => {
+}).finally(() => {
+  process.exit(process.exitCode ?? 0);
+});

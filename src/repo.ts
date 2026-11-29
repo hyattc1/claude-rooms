@@ -34,6 +34,8 @@ export interface GitSnapshot {
   dirty_files: string[];
   /** True when dirty_files was cut off at the cap. */
   dirty_truncated: boolean;
+  /** Every uncommitted path, uncapped. Used locally, never shared. */
+  all_dirty_files: string[];
   /** Most recent commit subjects, newest first. */
   recent_commits: string[];
 }
@@ -236,6 +238,7 @@ export class RepoResolver {
       dirty: parsed.files.length > 0,
       dirty_files: parsed.files.slice(0, DIRTY_FILES_CAP),
       dirty_truncated: parsed.files.length > DIRTY_FILES_CAP,
+      all_dirty_files: parsed.files,
       recent_commits,
     };
   }

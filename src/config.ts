@@ -6,12 +6,6 @@
 
 export type LockMode = "enforce" | "ask" | "warn" | "off";
 
-export interface IceServer {
-  urls: string | string[];
-  username?: string;
-  credential?: string;
-}
-
 export interface Config {
   /** Display name override. Empty means derive from git user.name. */
   actorName: string;
@@ -19,23 +13,15 @@ export interface Config {
   lockMode: LockMode;
   lockTtlMs: number;
   roomCodeWords: number;
-  /** Extra ICE servers (normally TURN) appended to the default STUN list. */
-  turnServers: IceServer[];
-  /** Rendezvous servers. Empty means use the built-in defaults. */
-  signaling: string[];
+  /** Relay URLs. Empty means use the built-in public defaults. */
+  relays: string[];
+  /** Wake an idle agent when something urgent arrives from a teammate. */
+  wakeWhenIdle: boolean;
   /** Problems found while parsing, for the doctor to print. */
   warnings: string[];
 }
 
-export const OPTION_KEYS = [
-  "ACTOR_NAME",
-  "SHARE_PROMPTS",
-  "LOCK_MODE",
-  "LOCK_TTL_MINUTES",
-  "ROOM_CODE_LENGTH",
-  "TURN_SERVERS",
-  "SIGNALING_SERVERS",
-] as const;
+export const OPTION_KEYS = ["ACTOR_NAME", "SHARE_PROMPTS", "LOCK_MODE", "LOCK_TTL_MINUTES", "ROOM_CODE_LENGTH", "RELAYS", "WAKE_WHEN_IDLE"] as const;
 
 export type OptionKey = (typeof OPTION_KEYS)[number];
 export type RawOptions = Partial<Record<OptionKey, string>>;
@@ -44,6 +30,7 @@ export const DEFAULT_LOCK_TTL_MINUTES = 30;
 export const ROOM_CODE_DEFAULT_WORDS = 4;
 export const ROOM_CODE_MIN_WORDS = 3;
 export const ROOM_CODE_MAX_WORDS = 8;
+export const MAX_RELAYS = 6;
 
 /** An option Claude Code left unset can arrive as an empty string or as the
  *  literal, unsubstituted `${user_config.key}` placeholder. Both mean unset. */
@@ -69,60 +56,39 @@ export function rawOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): RawOpti
   return out;
 }
 
-function parseIceServers(raw: string, warnings: string[]): IceServer[] {
-  if (!raw) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    warnings.push("turn_servers is not valid JSON and was ignored.");
-    return [];
-  }
-  if (!Array.isArray(parsed)) {
-    warnings.push("turn_servers must be a JSON array and was ignored.");
-    return [];
-  }
-  const out: IceServer[] = [];
-  for (const entry of parsed) {
-    if (!entry || typeof entry !== "object") continue;
-    const e = entry as Record<string, unknown>;
-    const urls = e.urls ?? e.url;
-    const okUrl = (u: unknown): u is string => typeof u === "string" && /^(stun|stuns|turn|turns):/i.test(u);
-    if (!(okUrl(urls) || (Array.isArray(urls) && urls.length > 0 && urls.every(okUrl)))) continue;
-    const server: IceServer = { urls: urls as string | string[] };
-    if (typeof e.username === "string") server.username = e.username;
-    if (typeof e.credential === "string") server.credential = e.credential;
-    out.push(server);
-  }
-  if (out.length === 0) warnings.push("turn_servers contained no usable stun:/turn: entries and was ignored.");
-  return out;
-}
-
-function parseSignaling(raw: string, warnings: string[]): string[] {
+function parseRelays(raw: string, warnings: string[]): string[] {
   if (!raw) return [];
   let list: unknown;
   if (raw.startsWith("[")) {
     try {
       list = JSON.parse(raw);
     } catch {
-      warnings.push("signaling_servers is not valid JSON and was ignored.");
+      warnings.push("relays is not valid JSON and was ignored. A comma separated list of wss:// URLs also works.");
       return [];
     }
   } else {
-    // Also accept a plain comma or space separated list, which is easier to
-    // type into the config dialog than JSON.
     list = raw.split(/[\s,]+/).filter(Boolean);
   }
   if (!Array.isArray(list)) {
-    warnings.push("signaling_servers must be a list of URLs and was ignored.");
+    warnings.push("relays must be a list of wss:// URLs and was ignored.");
     return [];
   }
   const out: string[] = [];
   for (const u of list) {
-    if (typeof u === "string" && /^(nostr\+)?wss?:\/\/[^\s]+$/i.test(u.trim())) out.push(u.trim());
-    else warnings.push(`signaling_servers entry ignored (expected ws://, wss:// or nostr+wss://): ${String(u).slice(0, 80)}`);
+    const s = typeof u === "string" ? u.trim().replace(/\/+$/, "") : "";
+    let ok = false;
+    try {
+      const parsed = new URL(s);
+      ok = (parsed.protocol === "wss:" || parsed.protocol === "ws:") && !!parsed.hostname && !parsed.username && !parsed.password;
+    } catch {
+      ok = false;
+    }
+    if (ok) out.push(s);
+    else warnings.push(`relays entry ignored (expected a wss:// URL without credentials): ${String(u).slice(0, 80)}`);
   }
-  return [...new Set(out)];
+  const unique = [...new Set(out)];
+  if (unique.length > MAX_RELAYS) warnings.push(`relays lists ${unique.length} servers. Only the first ${MAX_RELAYS} are used.`);
+  return unique.slice(0, MAX_RELAYS);
 }
 
 export function parseConfig(raw: RawOptions = {}): Config {
@@ -156,8 +122,8 @@ export function parseConfig(raw: RawOptions = {}): Config {
     lockMode,
     lockTtlMs: Math.round(ttlMinutes * 60 * 1000),
     roomCodeWords: words,
-    turnServers: parseIceServers(get("TURN_SERVERS"), warnings),
-    signaling: parseSignaling(get("SIGNALING_SERVERS"), warnings),
+    relays: parseRelays(get("RELAYS"), warnings),
+    wakeWhenIdle: truthy(get("WAKE_WHEN_IDLE")),
     warnings,
   };
 }
