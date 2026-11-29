@@ -37,12 +37,12 @@ after(async () => {
 
 let n = 0;
 /** One Claude Code window: its own process tree, repository and session id. */
-async function claude(name, { dataDir = tmpDir("rooms-e2e-data-"), options = {}, repo } = {}) {
-  const sid = `e2e-${name}-${(n += 1)}`;
+async function claude(name, { dataDir = tmpDir("rooms-e2e-data-"), options = {}, repo, sid: givenSid, delayServerMs = 0, awaitInit = true } = {}) {
+  const sid = givenSid ?? `e2e-${name}-${(n += 1)}`;
   const cwd = repo ?? makeRepo({ remote: REMOTE, files: FILES });
   const optionEnv = { CLAUDE_PLUGIN_OPTION_ACTOR_NAME: name, CLAUDE_PLUGIN_OPTION_RELAYS: relay.url };
   for (const [k, v] of Object.entries(options)) optionEnv[`CLAUDE_PLUGIN_OPTION_${k}`] = v;
-  const env = { ...process.env, CLAUDE_PLUGIN_DATA: dataDir, CLAUDE_PROJECT_DIR: cwd, ...optionEnv };
+  const env = { ...process.env, CLAUDE_PLUGIN_DATA: dataDir, CLAUDE_PROJECT_DIR: cwd, FAKE_SERVER_DELAY_MS: String(delayServerMs), ...optionEnv };
   delete env.CLAUDE_CODE_SESSION_ID;
   delete env.CLAUDE_PID;
   const proc = fork(FAKE, [SERVER], { env, stdio: ["ignore", "ignore", "inherit", "ipc"] });
@@ -82,8 +82,13 @@ async function claude(name, { dataDir = tmpDir("rooms-e2e-data-"), options = {},
       });
       proc.send({ kind: "mcp", message: { jsonrpc: "2.0", id, method, params } });
     });
-  const init = await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-claude", version: "0" } });
-  proc.send({ kind: "mcp", message: { jsonrpc: "2.0", method: "notifications/initialized" } });
+  const initializing = mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-claude", version: "0" } }).then((res) => {
+    proc.send({ kind: "mcp", message: { jsonrpc: "2.0", method: "notifications/initialized" } });
+    return res;
+  });
+  // With a delayed server the caller wants to act before it is up.
+  const init = awaitInit ? await initializing : null;
+  initializing.catch(() => {});
 
   const c = {
     name,
@@ -202,8 +207,13 @@ test("two developers on two machines: create, join, block, release, leave", asyn
   await waitFor(async () => (await ryan.hook("PreToolUse", editInput(ryan, "src/auth.ts"))).stdout === "", { what: "the file to be released after commit" });
 
   // The next prompt on Connor's side reports what Ryan did.
-  const digest = await connor.hook("UserPromptSubmit", { prompt: "what next?" });
-  assert.match(digest.json.hookSpecificOutput.additionalContext, /ryan joined the room/);
+  // Connor's agent has not been told about the room yet (it was joined by a
+  // slash command), so its next prompt carries the full picture.
+  const first = await connor.hook("UserPromptSubmit", { prompt: "what next?" });
+  assert.match(first.json.hookSpecificOutput.additionalContext, /## claude-rooms: you are in room/);
+  assert.match(first.json.hookSpecificOutput.additionalContext, /- ryan \(online/);
+  assert.match(first.json.systemMessage, /Online: ryan\./);
+  assert.equal((await connor.hook("UserPromptSubmit", { prompt: "and then?" })).stdout, "", "with nothing new, the next prompt adds nothing");
 
   const status = await connor.cli(["status"]);
   assert.match(status.stdout, /Teammates \(1 online\)/);
@@ -272,6 +282,42 @@ test("two Claude Code windows on one machine never cross wires", async () => {
   one.kill();
   two.kill();
   third.kill();
+});
+
+test("resume: the start hook waits for a server that is still starting, then rejoins", async () => {
+  const dataDir = tmpDir("rooms-e2e-race-");
+  const repo = makeRepo({ remote: REMOTE, files: FILES });
+  const ryan = await claude("ryan");
+  const before = await claude("connor", { dataDir, repo });
+  const code = codeFrom((await before.cli(["create"])).stdout);
+  await ryan.cli(["join", code]);
+  await ryan.hook("PreToolUse", editInput(ryan, "src/auth.ts"));
+  // Connor quits. The membership stays on disk.
+  before.closeStdin();
+  await before.waitServerExit();
+  before.kill();
+  await waitFor(async () => /connor \(left /.test(await ryan.tool("read_room_state")), { what: "ryan to see connor leave" });
+
+  // Connor resumes. Claude Code fires SessionStart at once, but the MCP
+  // server only comes up 1.5 seconds later.
+  const after = await claude("connor", { dataDir, repo, sid: before.sid, delayServerMs: 1500, awaitInit: false });
+  const started = Date.now();
+  const start = await after.hook("SessionStart", { source: "resume" });
+  assert.ok(Date.now() - started >= 1200, "the hook waited for the server instead of giving up");
+  assert.equal(start.code, 0);
+  assert.match(start.json.hookSpecificOutput.additionalContext, new RegExp(`you are in room ${code} as connor`));
+  assert.match(start.json.hookSpecificOutput.additionalContext, /src\/auth\.ts held by ryan/);
+  const denied = await after.hook("PreToolUse", editInput(after, "src/auth.ts"));
+  assert.equal(denied.json.hookSpecificOutput.permissionDecision, "deny");
+
+  // A session with no saved room never waits.
+  const fresh = await claude("dana", { delayServerMs: 1500, awaitInit: false });
+  const quick = await fresh.hook("SessionStart", { source: "startup" });
+  assert.ok(quick.ms < 800, `a session with nothing saved waited ${quick.ms}ms`);
+  assert.equal(quick.stdout, "");
+  ryan.kill();
+  after.kill();
+  fresh.kill();
 });
 
 test("hooks fail open and stay out of the way", async () => {

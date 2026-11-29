@@ -7,11 +7,15 @@
 // the hook prints nothing and exits 0, and Claude Code carries on as if the
 // plugin were not installed. Nothing here can block an edit by accident.
 
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 
 import { rawOptionsFromEnv } from "./config.ts";
-import { callServer } from "./ipc.ts";
+import { callServer, discoverServer } from "./ipc.ts";
+import { REJOIN_MAX_AGE_MS, readMembership } from "./membership.ts";
 import type { HookPayload } from "./session.ts";
+
+/** How long a SessionStart hook waits for the server to appear. */
+const SERVER_START_WAIT_MS = 6000;
 
 const TIMEOUT_MS: Record<string, number> = {
   SessionStart: 8000,
@@ -62,10 +66,25 @@ async function wake(input: Record<string, unknown>): Promise<void> {
   }
 }
 
+/** Set ROOMS_DEBUG_LOG to a file path to record what each hook received and
+ *  answered. For diagnosing a setup, never on by default: the log names
+ *  files and session ids. Prompts and file contents are left out. */
+function debug(event: string, input: Record<string, unknown>, output: unknown, ms: number): void {
+  const path = process.env.ROOMS_DEBUG_LOG;
+  if (!path) return;
+  try {
+    const { prompt: _prompt, tool_input, tool_response: _response, ...rest } = input;
+    appendFileSync(path, JSON.stringify({ at: new Date().toISOString(), event, ms, input: { ...rest, file_paths: filePaths(tool_input) }, output }) + "\n");
+  } catch {
+    // debugging must never break a hook
+  }
+}
+
 async function main(): Promise<void> {
   const event = process.argv[2] ?? "";
   const input = readStdin();
   if (event === "Wake") return wake(input);
+  const started = Date.now();
 
   const options = rawOptionsFromEnv();
   const payload: HookPayload = {
@@ -86,11 +105,23 @@ async function main(): Promise<void> {
     if (prompt) payload.prompt = prompt.slice(0, 2000);
   }
 
+  // Claude Code can fire SessionStart before it has finished starting the
+  // plugin's MCP server. That only matters for a session that has a room to
+  // walk back into, so only then is it worth waiting for the server.
+  if (event === "SessionStart" && payload.session_id && !discoverServer({ sessionId: payload.session_id })) {
+    const saved = readMembership(payload.session_id);
+    if (saved && Date.now() - saved.updated_at_ms <= REJOIN_MAX_AGE_MS) {
+      const deadline = Date.now() + SERVER_START_WAIT_MS;
+      while (Date.now() < deadline && !discoverServer({ sessionId: payload.session_id })) await new Promise((r) => setTimeout(r, 120));
+    }
+  }
+
   const output = await callServer<Record<string, unknown> | null>("hook", payload, {
     sessionId: payload.session_id,
     timeoutMs: TIMEOUT_MS[event] ?? 2000,
   });
   if (output && typeof output === "object") process.stdout.write(JSON.stringify(output) + "\n");
+  debug(event, input, output, Date.now() - started);
 }
 
 main()

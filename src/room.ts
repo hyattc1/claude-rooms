@@ -466,12 +466,25 @@ export class Room {
 
   // ---------- presence ----------
 
+  /** Peers we are hearing from, minus any whose own record says they left.
+   *  The goodbye message is best effort and can be lost or overtaken by a
+   *  late frame; the record is part of the document and is not. */
   onlinePeerIds(): Set<string> {
-    return this.presence.online();
+    const out = this.presence.online();
+    for (const id of out) {
+      if (id !== this.peerId && this.hasLeft(id)) out.delete(id);
+    }
+    return out;
   }
 
   isOnline(peerId: string): boolean {
-    return this.presence.isOnline(peerId);
+    if (peerId === this.peerId) return true;
+    return this.presence.isOnline(peerId) && !this.hasLeft(peerId);
+  }
+
+  private hasLeft(peerId: string): boolean {
+    const raw = this.actors.get(peerId);
+    return isRecord(raw) && typeof raw.left_at_ms === "number" && raw.left_at_ms > 0;
   }
 
   // ---------- writing my own record ----------

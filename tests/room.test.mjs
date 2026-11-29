@@ -411,6 +411,39 @@ test("sync: a late joiner receives everything that happened before", async () =>
   await w.close();
 });
 
+test("sync: a joiner is not called synced until it has received the room, even if it sent first", async () => {
+  const w = world();
+  const a = w.add("connor");
+  await w.settle();
+  a.room.setFocus("already here");
+  a.room.tryAcquire([K("a.ts")]);
+  await w.settle();
+  // Slow the wire so the joiner's own data goes out well before any reply lands.
+  w.hub.delayMs = 150;
+  const b = w.add("ryan");
+  assert.equal(await b.sync.waitForPeer(4000), true);
+  const v = b.room.view();
+  assert.equal(v.teammates.length, 1, "by the time join reports, the teammate's record has arrived");
+  assert.equal(v.teammates[0].focus, "already here");
+  assert.equal(v.locks.length, 1, "and so have their holds");
+  w.hub.delayMs = 0;
+  await w.close();
+});
+
+test("presence: a lost goodbye still reads as a departure once the record arrives", async () => {
+  const w = world();
+  const [a, b] = await linked(w, "connor", "ryan");
+  // Connor leaves: the record update gets through, the goodbye does not, and
+  // a stale frame from before even arrives afterwards.
+  a.room.leave();
+  await w.settle();
+  b.room.presence.heard("connor-id");
+  assert.equal(b.room.isOnline("connor-id"), false, "the record says they left");
+  assert.equal(b.room.view().teammates[0].online, false);
+  assert.ok(b.room.view().teammates[0].left_at_ms > 0);
+  await w.close();
+});
+
 test("sync: alone in a room, waitForPeer reports that after the timeout", async () => {
   const w = world();
   const a = w.add("connor");

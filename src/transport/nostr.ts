@@ -30,27 +30,33 @@ export const EVENT_KIND = 21717;
 const TOPIC_TAG = "x";
 const SUB_ID = "room";
 
-/** Relays that accepted anonymous ephemeral events of 60 KB and delivered
- *  them to a second connection when last probed (see tests/live). Operated
- *  by different parties. Override with the `relays` plugin option. */
+/** Community relays that passed a soak test with a brand new anonymous key:
+ *  every event accepted and delivered to a second connection for the whole
+ *  run, at sizes up to 30 KB (scripts/probe-relays.mjs). Each is run by a
+ *  different operator. Many well known relays are absent on purpose: they
+ *  take the first few events from an unknown key and then refuse, which is
+ *  worse than refusing outright. Override with the `relays` plugin option. */
 export const DEFAULT_RELAYS: readonly string[] = Object.freeze([
   "wss://nos.lol",
-  "wss://relay.primal.net",
   "wss://nostr.mom",
   "wss://relay.nostr.net",
   "wss://purplerelay.com",
-  "wss://offchain.pub",
   "wss://relay.snort.social",
   "wss://nostr.data.haus",
+  "wss://nostr.sathoarder.com",
+  "wss://relay.dwadziesciajeden.pl",
 ]);
 
 /** How many relays to hold open at once. */
-export const TARGET_RELAYS = 3;
+export const TARGET_RELAYS = 4;
 const BACKOFF_MIN_MS = 1000;
 const BACKOFF_MAX_MS = 60_000;
 /** After this many failures in a row, bring the next candidate into play. */
 const FAILURES_BEFORE_SPARE = 2;
 const REFUSALS_BEFORE_GIVING_UP = 3;
+/** A relay that took our events and then starts refusing them (a quota for
+ *  unknown keys) is dropped after this many refusals in a row. */
+const CONSECUTIVE_REFUSALS_BEFORE_GIVING_UP = 4;
 const SEEN_IDS_MAX = 4000;
 /** A relay that has swallowed this many of our events without echoing any
  *  back is treated as dead and reconnected. */
@@ -97,6 +103,7 @@ class RelayConn {
   lastError = "";
   connectedSinceMs = 0;
   failures = 0;
+  private refusalsInARow = 0;
   /** Events sent since this relay last delivered anything to us. */
   publishesSinceInbound = 0;
 
@@ -199,12 +206,15 @@ class RelayConn {
         this.publishesSinceInbound = 0;
         if (msg[2] === true) {
           this.accepted += 1;
+          this.refusalsInARow = 0;
         } else {
           this.rejected += 1;
+          this.refusalsInARow += 1;
           this.lastRejectReason = typeof msg[3] === "string" ? msg[3].slice(0, 200) : "rejected";
           // A relay that has never taken an event from us is not going to
-          // start. Stop using it and let a spare take its place.
-          if (this.accepted === 0 && this.rejected >= REFUSALS_BEFORE_GIVING_UP) {
+          // start, and one that has stopped is not going to resume soon.
+          // Stop using it and let a spare take its place.
+          if ((this.accepted === 0 && this.rejected >= REFUSALS_BEFORE_GIVING_UP) || this.refusalsInARow >= CONSECUTIVE_REFUSALS_BEFORE_GIVING_UP) {
             this.lastError = `refuses our events: ${this.lastRejectReason}`;
             this.close();
             this.bus.relayRefused();

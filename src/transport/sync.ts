@@ -350,10 +350,9 @@ export class RoomSync {
       }
     }
     this.latestPeerSv.set(from, theirSv);
-    if (!theyAreBehind && !iAmBehind) {
-      this.markSynced();
-      return;
-    }
+    // "Synced" means we hold everything this peer holds. Having sent them
+    // something proves nothing about what we have received.
+    if (!iAmBehind) this.markSynced();
     if (theyAreBehind) this.scheduleSyncReply(from);
     // Ask for what we lack by announcing our own state. Whoever has it answers.
     // Asking is urgent (we are missing something), so it may go out sooner
@@ -385,7 +384,6 @@ export class RoomSync {
           encoding.writeVarUint8Array(enc, diff);
         })
       );
-      this.markSynced();
     }, delay);
     timer.unref?.();
     this.replyTimers.set(to, timer);

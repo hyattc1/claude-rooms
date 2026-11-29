@@ -2,7 +2,7 @@ import { createRequire as __roomsCreateRequire } from "node:module";
 const require = __roomsCreateRequire(import.meta.url);
 
 // src/hook.ts
-import { readFileSync as readFileSync2 } from "node:fs";
+import { appendFileSync, readFileSync as readFileSync3 } from "node:fs";
 
 // src/config.ts
 var OPTION_KEYS = ["ACTOR_NAME", "SHARE_PROMPTS", "LOCK_MODE", "LOCK_TTL_MINUTES", "ROOM_CODE_LENGTH", "RELAYS", "WAKE_WHEN_IDLE"];
@@ -53,6 +53,9 @@ function candidateSocketsDirs() {
   } catch {
   }
   return out;
+}
+function sessionsDir() {
+  return join(dataDir(), "sessions");
 }
 function isSafeId(id) {
   return typeof id === "string" && id.length > 0 && id.length <= 128 && /^[A-Za-z0-9_.-]+$/.test(id) && !id.startsWith(".");
@@ -223,7 +226,34 @@ async function callServer(method, params, opts = {}) {
   }
 }
 
+// src/membership.ts
+import { readFileSync as readFileSync2, readdirSync as readdirSync3, statSync, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { join as join3 } from "node:path";
+var REJOIN_MAX_AGE_MS = 12 * 60 * 60 * 1e3;
+var FILE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
+function fileFor(sessionId) {
+  return isSafeId(sessionId) ? join3(sessionsDir(), `${sessionId}.json`) : null;
+}
+function readMembership(sessionId) {
+  const p = fileFor(sessionId);
+  if (!p) return null;
+  try {
+    const m = JSON.parse(readFileSync2(p, "utf8"));
+    if (typeof m.room_code !== "string" || typeof m.name !== "string" || typeof m.peer_id !== "string") return null;
+    return {
+      room_code: m.room_code,
+      name: m.name,
+      peer_id: m.peer_id,
+      joined_at_ms: typeof m.joined_at_ms === "number" ? m.joined_at_ms : 0,
+      updated_at_ms: typeof m.updated_at_ms === "number" ? m.updated_at_ms : 0
+    };
+  } catch {
+    return null;
+  }
+}
+
 // src/hook.ts
+var SERVER_START_WAIT_MS = 6e3;
 var TIMEOUT_MS = {
   SessionStart: 8e3,
   UserPromptSubmit: 2500,
@@ -236,7 +266,7 @@ var TIMEOUT_MS = {
 };
 function readStdin() {
   try {
-    const raw = readFileSync2(0, "utf8");
+    const raw = readFileSync3(0, "utf8");
     const parsed = raw.trim() ? JSON.parse(raw) : {};
     return typeof parsed === "object" && parsed !== null ? parsed : {};
   } catch {
@@ -264,10 +294,20 @@ async function wake(input) {
     process.exitCode = 2;
   }
 }
+function debug(event, input, output, ms) {
+  const path = process.env.ROOMS_DEBUG_LOG;
+  if (!path) return;
+  try {
+    const { prompt: _prompt, tool_input, tool_response: _response, ...rest } = input;
+    appendFileSync(path, JSON.stringify({ at: (/* @__PURE__ */ new Date()).toISOString(), event, ms, input: { ...rest, file_paths: filePaths(tool_input) }, output }) + "\n");
+  } catch {
+  }
+}
 async function main() {
   const event = process.argv[2] ?? "";
   const input = readStdin();
   if (event === "Wake") return wake(input);
+  const started = Date.now();
   const options = rawOptionsFromEnv();
   const payload = {
     event,
@@ -285,11 +325,19 @@ async function main() {
     const prompt = str(input.prompt);
     if (prompt) payload.prompt = prompt.slice(0, 2e3);
   }
+  if (event === "SessionStart" && payload.session_id && !discoverServer({ sessionId: payload.session_id })) {
+    const saved = readMembership(payload.session_id);
+    if (saved && Date.now() - saved.updated_at_ms <= REJOIN_MAX_AGE_MS) {
+      const deadline = Date.now() + SERVER_START_WAIT_MS;
+      while (Date.now() < deadline && !discoverServer({ sessionId: payload.session_id })) await new Promise((r) => setTimeout(r, 120));
+    }
+  }
   const output = await callServer("hook", payload, {
     sessionId: payload.session_id,
     timeoutMs: TIMEOUT_MS[event] ?? 2e3
   });
   if (output && typeof output === "object") process.stdout.write(JSON.stringify(output) + "\n");
+  debug(event, input, output, Date.now() - started);
 }
 main().catch(() => {
 }).finally(() => {

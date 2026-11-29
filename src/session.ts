@@ -75,8 +75,11 @@ interface Joined {
   room: Room;
   sync: RoomSync;
   membership: Membership;
-  /** The view the agent was last told about in full. */
+  /** The view the agent was last brought up to date with. Starts as the
+   *  room at the moment of joining. */
   digestBase: RoomView | null;
+  /** Whether the agent has been given the full room context this session. */
+  contextDelivered: boolean;
   /** Urgent items already delivered since digestBase, so they are not repeated. */
   delivered: Set<string>;
   /** Uncommitted paths at the last git refresh, per repo, to spot new ones. */
@@ -124,6 +127,7 @@ export class Session {
   private wakeCheck: NodeJS.Timeout | null = null;
   private wakeTimes: number[] = [];
   private unsubscribeRoom: (() => void) | null = null;
+  private readonly restoreTried = new Set<string>();
 
   constructor(opts: SessionOpts) {
     this.version = opts.version;
@@ -132,7 +136,7 @@ export class Session {
     this.config = parseConfig(this.envOptions);
     this.cwd = opts.defaultCwd ?? process.cwd();
     this.timers = opts.timers ?? true;
-    this.peerWaitMs = opts.peerWaitMs ?? 3500;
+    this.peerWaitMs = opts.peerWaitMs ?? 3000;
     this.busFactory = opts.busFactory ?? ((topic, relays) => new NostrBus({ topic, relays }));
   }
 
@@ -179,8 +183,9 @@ export class Session {
   }
 
   /** `expectPeers` is false for a room we just made up: nobody can be in it
-   *  yet, so only wait long enough to know whether a relay is reachable. */
-  private async enter(code: string, identity: { peerId?: string; name?: string; joinedAtMs?: number } = {}, expectPeers = true): Promise<Joined> {
+   *  yet, so only wait long enough to know whether a relay is reachable.
+   *  `maxWaitMs` caps the wait for callers on a short deadline. */
+  private async enter(code: string, identity: { peerId?: string; name?: string; joinedAtMs?: number } = {}, expectPeers = true, maxWaitMs?: number): Promise<Joined> {
     if (this.joined) await this.exit({ forget: true });
     const name = identity.name ?? chooseName(this.config.actorName, await gitUserName(this.cwd));
     const keys = await deriveRoomKeys(code);
@@ -202,6 +207,7 @@ export class Session {
       sync,
       membership: { room_code: code, name, peer_id: room.peerId, joined_at_ms: identity.joinedAtMs ?? t, updated_at_ms: t },
       digestBase: null,
+      contextDelivered: false,
       delivered: new Set(),
       knownDirty: new Map(),
       lastMidTurnMs: 0,
@@ -218,8 +224,32 @@ export class Session {
       this.gitTimer = setInterval(() => this.pollGit(), GIT_POLL_MS);
       this.gitTimer.unref?.();
     }
-    await Promise.all([this.refreshGit({ commits: true }), expectPeers ? sync.waitForPeer(this.peerWaitMs) : this.waitForRelay(sync, Math.min(this.peerWaitMs, 2500))]);
+    const wait = expectPeers ? (maxWaitMs === undefined ? this.waitForPeer(sync) : sync.waitForPeer(maxWaitMs)) : this.waitForRelay(sync, Math.min(this.peerWaitMs, 2500));
+    await Promise.all([this.refreshGit({ commits: true }), wait]);
+    joined.digestBase = room.view();
     return joined;
+  }
+
+  /** Wait for a teammate to answer. Relays connect at different speeds, so
+   *  "nobody is here" is only believable once the relays have been up for a
+   *  moment. Returns as soon as someone answers; otherwise gives up after
+   *  `peerWaitMs` if the connections have settled, or twice that if not. */
+  private async waitForPeer(sync: RoomSync): Promise<void> {
+    const start = Date.now();
+    const found = sync.waitForPeer(this.peerWaitMs * 2);
+    let done = false;
+    void found.then(() => (done = true));
+    while (!done) {
+      await Promise.race([found, new Promise((r) => setTimeout(r, 50))]);
+      const elapsed = Date.now() - start;
+      if (done || elapsed >= this.peerWaitMs * 2) return;
+      if (elapsed >= this.peerWaitMs) {
+        const relays = sync.status().bus.relays;
+        const open = relays.filter((r) => r.state === "open");
+        const settled = relays.length === 0 || (open.length >= Math.min(2, relays.length) && open.every((r) => Date.now() - r.connected_since_ms > 1200));
+        if (settled) return;
+      }
+    }
   }
 
   private async waitForRelay(sync: RoomSync, timeoutMs: number): Promise<void> {
@@ -387,11 +417,35 @@ export class Session {
     this.wakeCheck.unref?.();
   }
 
+  /** Walk back into the room this session was in, if it has a recent one
+   *  saved. Normally SessionStart does this. It is also tried on the first
+   *  other hook of a session, because Claude Code can fire SessionStart
+   *  before this server has finished starting, and because reloading plugins
+   *  restarts the server in the middle of a session. */
+  private async restore(sessionId: string, maxWaitMs?: number): Promise<boolean> {
+    if (this.joined) return false;
+    this.restoreTried.add(sessionId);
+    const saved = readMembership(sessionId);
+    if (!saved) return false;
+    if (this.now() - saved.updated_at_ms > REJOIN_MAX_AGE_MS) {
+      removeMembership(sessionId);
+      return false;
+    }
+    await this.exclusive(async () => {
+      if (!this.joined) await this.enter(saved.room_code, { peerId: saved.peer_id, name: saved.name, joinedAtMs: saved.joined_at_ms }, true, maxWaitMs);
+    });
+    return this.joined !== null;
+  }
+
   // ---------- hooks ----------
 
   async handleHook(p: HookPayload): Promise<HookOutput> {
     const previousSession = this.sessionId;
     this.absorb(p);
+    if (!this.joined && p.session_id && p.event !== "SessionStart" && p.event !== "SessionEnd" && !this.restoreTried.has(p.session_id)) {
+      // Keep it short: an edit hook is waiting on the answer.
+      await this.restore(p.session_id, 1200);
+    }
     switch (p.event) {
       case "SessionStart":
         return this.onSessionStart(p, previousSession);
@@ -416,14 +470,15 @@ export class Session {
   private async onSessionStart(p: HookPayload, previousSession: string | null): Promise<HookOutput> {
     const sid = p.session_id;
     if (sid) {
-      const saved = readMembership(sid);
-      const fresh = saved && this.now() - saved.updated_at_ms <= REJOIN_MAX_AGE_MS;
-      const elsewhere = saved && this.joined && saved.room_code !== this.joined.membership.room_code;
-      if (saved && !fresh) removeMembership(sid);
-      // Walk back into the room this session was in, unless this terminal is
-      // already in that same room.
-      if (saved && fresh && (!this.joined || (elsewhere && sid !== previousSession))) {
-        await this.exclusive(() => this.enter(saved.room_code, { peerId: saved.peer_id, name: saved.name, joinedAtMs: saved.joined_at_ms }));
+      if (!this.joined) {
+        await this.restore(sid);
+      } else if (sid !== previousSession) {
+        // This terminal is in a room and the session id changed. If the
+        // session being resumed belongs to a different room, switch to it.
+        const saved = readMembership(sid);
+        if (saved && saved.room_code !== this.joined.membership.room_code && this.now() - saved.updated_at_ms <= REJOIN_MAX_AGE_MS) {
+          await this.exclusive(() => this.enter(saved.room_code, { peerId: saved.peer_id, name: saved.name, joinedAtMs: saved.joined_at_ms }));
+        }
       }
       // A cleared or compacted session keeps the room under its new id. The
       // old id's file is no longer needed.
@@ -437,12 +492,19 @@ export class Session {
     j.room.setPlanMode(p.permission_mode === "plan");
     j.room.setStatus("idle");
     await Promise.race([this.refreshGit({ commits: true }), new Promise((r) => setTimeout(r, 1500))]);
+    return this.fullContext(j, "SessionStart");
+  }
+
+  /** The complete picture of the room plus how to work in it. Sent once per
+   *  session; after that the agent gets digests. */
+  private fullContext(j: Joined, event: string): HookOutput {
     const view = j.room.view();
     j.digestBase = view;
+    j.contextDelivered = true;
     j.delivered.clear();
     this.pendingAlerts = [];
     const online = view.teammates.filter((m) => m.online).map((m) => m.label);
-    return hookContext("SessionStart", formatSessionContext(view, { now: this.now(), lockMode: this.config.lockMode, sharePrompts: this.config.sharePrompts }), {
+    return hookContext(event, formatSessionContext(view, { now: this.now(), lockMode: this.config.lockMode, sharePrompts: this.config.sharePrompts }), {
       systemMessage: `rooms: in ${view.room_code} as ${view.me.label}. ${online.length > 0 ? `Online: ${online.join(", ")}.` : "Nobody else is here yet."}`,
     });
   }
@@ -458,6 +520,9 @@ export class Session {
     else j.room.setLastPrompt(null);
     void this.refreshGit();
     this.persist();
+    // The agent has not been told about this room yet: it was joined with a
+    // slash command just now, or the session-start hook missed the server.
+    if (!j.contextDelivered) return this.fullContext(j, "UserPromptSubmit");
     const text = this.collectDigest(j, false);
     return text ? hookContext("UserPromptSubmit", text) : null;
   }
@@ -731,7 +796,6 @@ export class Session {
   private async cliCreate(): Promise<CliResponse> {
     const code = generateRoomCode(this.config.roomCodeWords);
     const j = await this.exclusive(() => this.enter(code, {}, false));
-    j.digestBase = j.room.view();
     return { text: this.joinSummary(j, true), code: 0 };
   }
 
@@ -743,7 +807,6 @@ export class Session {
     }
     if (this.joined?.membership.room_code === code) return { text: `Already in room ${code}.`, code: 0 };
     const j = await this.exclusive(() => this.enter(code));
-    j.digestBase = j.room.view();
     return { text: this.joinSummary(j, false), code: 0 };
   }
 

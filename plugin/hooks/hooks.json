@@ -10,7 +10,7 @@
               "${CLAUDE_PLUGIN_ROOT}/dist/hook.js",
               "SessionStart"
             ],
-            "timeout": 10
+            "timeout": 20
           }
         ]
       }
