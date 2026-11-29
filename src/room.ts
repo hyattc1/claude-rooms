@@ -362,6 +362,10 @@ export class Room {
   private readonly offlineSince = new Map<string, number>();
   /** Locks taken in PreToolUse whose edit has not been confirmed yet. */
   private readonly pending = new Set<string>();
+  /** My own record. This copy is the source of truth: if the document ever
+   *  disagrees (a concurrent write from an earlier session of mine, or a
+   *  peer overwriting my entry), the document is corrected from it. */
+  private selfRecord: ActorRecord;
   private lastTerritoryClaimMs = 0;
   private lastNoteMs = 0;
   private destroyed = false;
@@ -384,24 +388,36 @@ export class Room {
     this.notes = this.doc.getArray("notes");
     this.presence = new Presence(this.peerId, { now: this.now });
 
-    this.actors.observe((event) => {
+    this.actors.observe((event, transaction) => {
       const t = this.now();
       for (const key of event.keysChanged) this.seenAt.set(key, t);
+      if (!transaction.local && event.keysChanged.has(this.peerId)) queueMicrotask(() => this.reassertSelf());
     });
     this.doc.on("update", () => this.emitChange());
     this.presence.onChange(() => this.emitChange());
 
+    const t0 = this.now();
+    this.selfRecord = this.blankSelf(t0);
     this.doc.transact(() => {
       const meta = this.doc.getMap("meta");
       const cur = meta.get("schema_version");
       if (typeof cur !== "number" || cur < SCHEMA_VERSION) meta.set("schema_version", SCHEMA_VERSION);
-      const t = this.now();
-      const existing = readActor(this.peerId, this.actors.get(this.peerId));
-      // Rejoining with the same peer id (a resumed session) keeps the old
-      // record's history and just marks it current again.
-      const base: ActorRecord = existing ?? this.blankSelf(t);
-      this.actors.set(this.peerId, { ...base, name: this.name, left_at_ms: 0, status: "idle", status_since_ms: t, updated_at_ms: t, client_version: this.clientVersion });
+      this.actors.set(this.peerId, this.selfRecord);
     });
+  }
+
+  /** Called when someone else's write landed on my record. A resumed session
+   *  reuses its peer id, so the usual cause is my own earlier record arriving
+   *  from a teammate: keep its join time (labels stay stable) and put the
+   *  current state back on top. */
+  private reassertSelf(): void {
+    if (this.destroyed) return;
+    const stored = readActor(this.peerId, this.actors.get(this.peerId));
+    if (stored && stored.joined_at_ms > 0 && stored.joined_at_ms < this.selfRecord.joined_at_ms) {
+      this.selfRecord = { ...this.selfRecord, joined_at_ms: stored.joined_at_ms };
+    }
+    if (stored && JSON.stringify(stored) === JSON.stringify(this.selfRecord)) return;
+    this.doc.transact(() => this.actors.set(this.peerId, this.selfRecord));
   }
 
   setSessionId(sessionId: string): void {
@@ -445,7 +461,7 @@ export class Room {
   }
 
   private self(): ActorRecord {
-    return readActor(this.peerId, this.actors.get(this.peerId)) ?? this.blankSelf(this.now());
+    return this.selfRecord;
   }
 
   // ---------- presence ----------
@@ -478,21 +494,20 @@ export class Room {
    *  the document was updated. */
   private updateSelf(mutate: (rec: ActorRecord) => number | void): boolean {
     if (this.destroyed) return false;
-    let changed = false;
-    this.doc.transact(() => {
-      const before = this.self();
-      const after: ActorRecord = structuredClone(before);
-      const redactions = mutate(after) ?? 0;
-      after.id = this.peerId;
-      after.name = this.name;
-      after.redactions_count = before.redactions_count + redactions;
-      const strip = (r: ActorRecord): string => JSON.stringify({ ...r, updated_at_ms: 0 });
-      if (strip(before) === strip(after) && this.actors.has(this.peerId)) return;
-      after.updated_at_ms = this.now();
-      this.actors.set(this.peerId, after);
-      changed = true;
-    });
-    return changed;
+    const before = this.selfRecord;
+    const after: ActorRecord = structuredClone(before);
+    const redactions = mutate(after) ?? 0;
+    after.id = this.peerId;
+    after.name = this.name;
+    after.redactions_count = before.redactions_count + redactions;
+    const strip = (r: ActorRecord): string => JSON.stringify({ ...r, updated_at_ms: 0 });
+    if (strip(before) === strip(after)) return false;
+    after.updated_at_ms = this.now();
+    // Normalize through the same reader peers use, so what we hold in memory
+    // is exactly what they will see.
+    this.selfRecord = readActor(this.peerId, after) ?? after;
+    this.doc.transact(() => this.actors.set(this.peerId, this.selfRecord));
+    return true;
   }
 
   setFocus(focus: string): string {

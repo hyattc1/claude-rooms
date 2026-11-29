@@ -34,7 +34,7 @@ function parseArgs(argv: string[]): { command: string; args: string[]; flags: Ma
     const a = argv[i];
     if (a === "--skill") {
       flags.set("skill", "1");
-    } else if (a === "--session" || a === "--port" || a === "--host") {
+    } else if (a === "--session" || a === "--port" || a === "--host" || a === "--data") {
       flags.set(a.slice(2), argv[i + 1] ?? "");
       i += 1;
     } else if (!command) {
@@ -105,6 +105,10 @@ async function runRelay(flags: Map<string, string>): Promise<void> {
 async function main(): Promise<void> {
   const { command, args, flags } = parseArgs(process.argv.slice(2));
   fromSkill = flags.has("skill");
+  // A slash command passes the plugin's data directory explicitly, because
+  // its inline command does not inherit CLAUDE_PLUGIN_DATA.
+  const data = flags.get("data");
+  if (data && !data.includes("${")) process.env.CLAUDE_PLUGIN_DATA = data;
   if (!command || command === "help" || command === "--help" || command === "-h") out(usage());
   if (command === "version" || command === "--version") out(VERSION);
   if (command === "relay") return runRelay(flags);

@@ -14,9 +14,10 @@
 // A client finds its server by session id first, then by walking its own
 // process ancestry until it reaches a pid with a registry file. That second
 // path is what makes the very first hook of a session work, and it is why two
-// Claude Code windows in the same directory never cross wires. If neither
-// matches and exactly one live server exists, the client uses it. With more
-// than one candidate it gives up, and the caller fails open.
+// Claude Code windows in the same directory never cross wires. A caller with
+// no session id at all (someone running the CLI by hand) may use the only
+// live server if there is exactly one. Otherwise discovery fails and the
+// caller fails open.
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -25,7 +26,7 @@ import { createConnection, createServer, type Server as NetServer, type Socket }
 import { platform, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 
-import { ensurePrivateDir, isSafeId, socketsDir } from "./paths.ts";
+import { candidateSocketsDirs, ensurePrivateDir, isSafeId, socketsDir } from "./paths.ts";
 
 const IS_WINDOWS = platform() === "win32";
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
@@ -41,13 +42,13 @@ export interface SocketManifest {
   version: string;
 }
 
-function pidManifestPath(pid: number): string {
-  return join(socketsDir(), `pid-${pid}.json`);
+function pidManifestPath(pid: number, dir = socketsDir()): string {
+  return join(dir, `pid-${pid}.json`);
 }
 
-function sessionManifestPath(sessionId: string): string {
+function sessionManifestPath(sessionId: string, dir = socketsDir()): string {
   if (!isSafeId(sessionId)) throw new Error("invalid session id");
-  return join(socketsDir(), `session-${sessionId}.json`);
+  return join(dir, `session-${sessionId}.json`);
 }
 
 function chooseSocketPath(): string {
@@ -378,22 +379,39 @@ export interface Discovery {
 }
 
 export function discoverServer(opts: DiscoveryOpts = {}): Discovery | null {
+  const dirs = candidateSocketsDirs();
   if (opts.sessionId && isSafeId(opts.sessionId)) {
-    const m = liveManifest(sessionManifestPath(opts.sessionId));
-    if (m) return { manifest: m, via: "session" };
+    for (const dir of dirs) {
+      const m = liveManifest(sessionManifestPath(opts.sessionId, dir));
+      if (m) return { manifest: m, via: "session" };
+    }
   }
   // Cheap guesses first: our direct parent and the pid Claude Code advertises.
+  const tried = new Set<number>();
+  const byPid = (pid: number): Discovery | null => {
+    if (!Number.isInteger(pid) || pid <= 1 || tried.has(pid)) return null;
+    tried.add(pid);
+    for (const dir of dirs) {
+      const m = liveManifest(pidManifestPath(pid, dir));
+      if (m) return { manifest: m, via: "ancestor" };
+    }
+    return null;
+  };
   for (const pid of [process.ppid, Number(process.env.CLAUDE_PID)]) {
-    if (!Number.isInteger(pid) || pid <= 1) continue;
-    const m = liveManifest(pidManifestPath(pid));
-    if (m) return { manifest: m, via: "ancestor" };
+    const hit = byPid(pid);
+    if (hit) return hit;
   }
   for (const pid of ancestorPids()) {
-    const m = liveManifest(pidManifestPath(pid));
-    if (m) return { manifest: m, via: "ancestor" };
+    const hit = byPid(pid);
+    if (hit) return hit;
   }
-  const live = listLiveServers();
-  if (live.length === 1) return { manifest: live[0], via: "only-server" };
+  // Last resort, only for a person running the CLI by hand with no session
+  // to name. A hook always knows its session, and guessing there could hand
+  // one window's events to another window's server.
+  if (!opts.sessionId) {
+    const live = listLiveServers();
+    if (live.length === 1) return { manifest: live[0], via: "only-server" };
+  }
   return null;
 }
 
@@ -401,16 +419,18 @@ export function discoverServer(opts: DiscoveryOpts = {}): Discovery | null {
  *  path and by the doctor. */
 export function listLiveServers(): SocketManifest[] {
   const byPid = new Map<number, SocketManifest>();
-  let entries: string[];
-  try {
-    entries = readdirSync(socketsDir());
-  } catch {
-    return [];
-  }
-  for (const name of entries) {
-    if (!name.endsWith(".json")) continue;
-    const m = liveManifest(join(socketsDir(), name));
-    if (m) byPid.set(m.server_pid, m);
+  for (const dir of candidateSocketsDirs()) {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      if (!name.endsWith(".json")) continue;
+      const m = liveManifest(join(dir, name));
+      if (m) byPid.set(m.server_pid, m);
+    }
   }
   return [...byPid.values()];
 }

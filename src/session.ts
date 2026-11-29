@@ -178,7 +178,9 @@ export class Session {
     return run;
   }
 
-  private async enter(code: string, identity: { peerId?: string; name?: string; joinedAtMs?: number } = {}): Promise<Joined> {
+  /** `expectPeers` is false for a room we just made up: nobody can be in it
+   *  yet, so only wait long enough to know whether a relay is reachable. */
+  private async enter(code: string, identity: { peerId?: string; name?: string; joinedAtMs?: number } = {}, expectPeers = true): Promise<Joined> {
     if (this.joined) await this.exit({ forget: true });
     const name = identity.name ?? chooseName(this.config.actorName, await gitUserName(this.cwd));
     const keys = await deriveRoomKeys(code);
@@ -216,8 +218,13 @@ export class Session {
       this.gitTimer = setInterval(() => this.pollGit(), GIT_POLL_MS);
       this.gitTimer.unref?.();
     }
-    await Promise.all([this.refreshGit({ commits: true }), sync.waitForPeer(this.peerWaitMs)]);
+    await Promise.all([this.refreshGit({ commits: true }), expectPeers ? sync.waitForPeer(this.peerWaitMs) : this.waitForRelay(sync, Math.min(this.peerWaitMs, 2500))]);
     return joined;
+  }
+
+  private async waitForRelay(sync: RoomSync, timeoutMs: number): Promise<void> {
+    const start = Date.now();
+    while (sync.status().bus.open === 0 && Date.now() - start < timeoutMs) await new Promise((r) => setTimeout(r, 40));
   }
 
   /** Leave the room. `forget` also drops the saved membership, so a later
@@ -723,7 +730,7 @@ export class Session {
 
   private async cliCreate(): Promise<CliResponse> {
     const code = generateRoomCode(this.config.roomCodeWords);
-    const j = await this.exclusive(() => this.enter(code));
+    const j = await this.exclusive(() => this.enter(code, {}, false));
     j.digestBase = j.room.view();
     return { text: this.joinSummary(j, true), code: 0 };
   }
@@ -798,6 +805,7 @@ export class Session {
     lines.push("Session");
     lines.push(`  session id:  ${this.sessionId ?? "(not seen yet)"}`);
     lines.push(`  directory:   ${this.cwd}`);
+    lines.push(`  data:        ${dataDir()}`);
     const repo = await this.resolver.repoFor(this.cwd).catch(() => null);
     lines.push(`  repository:  ${repo ? `${repo.id}` : "none (not inside a git repository, so files here are not shared or locked)"}`);
     if (repo) lines.push("               Teammates need this same id for file holds to line up. It comes from the origin remote.");
@@ -839,7 +847,7 @@ export class Session {
 
   /** Open two throwaway connections on a random topic and see which relays
    *  carry a message from one to the other. */
-  private async probeRelays(timeoutMs = 5000): Promise<{ relays: Array<{ url: string; ok: boolean; detail: string }> }> {
+  private async probeRelays(timeoutMs = 6000): Promise<{ relays: Array<{ url: string; ok: boolean; detail: string }> }> {
     const topic = `probe${newPeerId()}`;
     const list = this.config.relays.length > 0 ? this.config.relays : DEFAULT_RELAYS;
     let a: Bus;
@@ -857,12 +865,19 @@ export class Session {
     let sent = 0;
     while (Date.now() - started < timeoutMs) {
       await new Promise((r) => setTimeout(r, 400));
-      if (a.status().open > 0 && b.status().open > 0 && sent < 3) {
+      if (a.status().open > 0 && b.status().open > 0 && sent < 6) {
         a.publish(new Uint8Array([1, 2, 3, sent]));
         sent += 1;
       }
-      const st = a.status();
-      if (got && st.relays.length > 0 && st.relays.every((r) => r.state === "open" && r.accepted + r.rejected > 0)) break;
+      // Done once every relay has either carried a message across or shown
+      // that it will not. Slower relays get the full timeout.
+      const receiving = b.status().relays;
+      const settled = a.status().relays.every((r) => {
+        if (r.state !== "open") return Date.now() - started > 2500;
+        if (r.rejected > 0 && r.accepted === 0) return true;
+        return (receiving.find((x) => x.url === r.url)?.received ?? 0) > 0;
+      });
+      if (got && settled) break;
     }
     const sa = a.status();
     const sb = b.status();

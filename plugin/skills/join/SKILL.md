@@ -5,6 +5,6 @@ disable-model-invocation: true
 allowed-tools: Bash(node *)
 ---
 
-!`node "${CLAUDE_PLUGIN_ROOT}/dist/cli.js" join "$ARGUMENTS" --skill --session "${CLAUDE_SESSION_ID}"`
+!`node "${CLAUDE_PLUGIN_ROOT}/dist/cli.js" join "$ARGUMENTS" --skill --data "${CLAUDE_PLUGIN_DATA}" --session "${CLAUDE_SESSION_ID}"`
 
 Show the user the output above exactly as it is, inside a code block, and stop. Do not add commentary and do not call any tools.

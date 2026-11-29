@@ -33,10 +33,13 @@ const T_BYE = 4;
 const T_CHUNK = 5;
 
 export const HEARTBEAT_MS = 20_000;
-const UPDATE_DEBOUNCE_MS = 80;
+/** Long enough to merge a burst of writes into one message, short enough
+ *  that a file hold reaches teammates before they are likely to want it. */
+const UPDATE_DEBOUNCE_MS = 30;
 /** Do not answer the same peer's lag more often than this. */
 const SYNC_REPLY_MIN_INTERVAL_MS = 1500;
 const STATE_MIN_INTERVAL_MS = 1500;
+const STATE_REQUEST_MIN_INTERVAL_MS = 300;
 const CHUNK_PAYLOAD_BYTES = MAX_BLOB_BYTES - 400;
 const MAX_REASSEMBLY_BYTES = 8 * 1024 * 1024;
 const REASSEMBLY_TTL_MS = 30_000;
@@ -243,10 +246,10 @@ export class RoomSync {
 
   /** Announce our state vector. `force` bypasses the rate limit, for the
    *  heartbeat and for a fresh connection. */
-  private sendState(force = false): void {
+  private sendState(force = false, minIntervalMs = STATE_MIN_INTERVAL_MS): void {
     if (this.stopped) return;
     const t = this.now();
-    const wait = STATE_MIN_INTERVAL_MS - (t - this.lastStateSentMs);
+    const wait = minIntervalMs - (t - this.lastStateSentMs);
     if (!force && wait > 0) {
       if (!this.stateTimer) {
         this.stateTimer = setTimeout(() => {
@@ -353,7 +356,9 @@ export class RoomSync {
     }
     if (theyAreBehind) this.scheduleSyncReply(from);
     // Ask for what we lack by announcing our own state. Whoever has it answers.
-    if (iAmBehind) this.sendState(false);
+    // Asking is urgent (we are missing something), so it may go out sooner
+    // than a routine announcement.
+    if (iAmBehind) this.sendState(false, STATE_REQUEST_MIN_INTERVAL_MS);
   }
 
   /** Send `to` what it is missing, after a short random delay. In a room of

@@ -38,7 +38,6 @@ export const DEFAULT_RELAYS: readonly string[] = Object.freeze([
   "wss://relay.primal.net",
   "wss://nostr.mom",
   "wss://relay.nostr.net",
-  "wss://nostr.bitcoiner.social",
   "wss://purplerelay.com",
   "wss://offchain.pub",
   "wss://relay.snort.social",
@@ -51,6 +50,7 @@ const BACKOFF_MIN_MS = 1000;
 const BACKOFF_MAX_MS = 60_000;
 /** After this many failures in a row, bring the next candidate into play. */
 const FAILURES_BEFORE_SPARE = 2;
+const REFUSALS_BEFORE_GIVING_UP = 3;
 const SEEN_IDS_MAX = 4000;
 /** A relay that has swallowed this many of our events without echoing any
  *  back is treated as dead and reconnected. */
@@ -202,6 +202,13 @@ class RelayConn {
         } else {
           this.rejected += 1;
           this.lastRejectReason = typeof msg[3] === "string" ? msg[3].slice(0, 200) : "rejected";
+          // A relay that has never taken an event from us is not going to
+          // start. Stop using it and let a spare take its place.
+          if (this.accepted === 0 && this.rejected >= REFUSALS_BEFORE_GIVING_UP) {
+            this.lastError = `refuses our events: ${this.lastRejectReason}`;
+            this.close();
+            this.bus.relayRefused();
+          }
         }
         return;
       }
@@ -348,6 +355,16 @@ export class NostrBus implements Bus {
         spare.connect();
       }
     }
+  }
+
+  /** A relay turned out to reject everything we send (an allowlist, a paid
+   *  tier, a policy against unknown keys). Replace it. */
+  relayRefused(): void {
+    if (this.stopped || this.nextSpare >= this.candidates.length) return;
+    const spare = new RelayConn(this.candidates[this.nextSpare], this);
+    this.nextSpare += 1;
+    this.conns.push(spare);
+    spare.connect();
   }
 
   deliver(ev: NostrEvent): void {

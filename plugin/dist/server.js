@@ -36372,13 +36372,13 @@ function mergeRawOptions(...sources) {
 
 // src/ipc.ts
 import { randomBytes } from "node:crypto";
-import { chmodSync as chmodSync2, existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync as chmodSync2, existsSync, readFileSync, readdirSync as readdirSync2, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { platform, tmpdir, userInfo } from "node:os";
 import { join as join2 } from "node:path";
 
 // src/paths.ts
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 var PLUGIN_NAME = "rooms";
@@ -36408,12 +36408,12 @@ function isSafeId(id2) {
 var IS_WINDOWS = platform() === "win32";
 var MAX_LINE_BYTES = 4 * 1024 * 1024;
 var MAX_SOCKET_PATH = 100;
-function pidManifestPath(pid) {
-  return join2(socketsDir(), `pid-${pid}.json`);
+function pidManifestPath(pid, dir = socketsDir()) {
+  return join2(dir, `pid-${pid}.json`);
 }
-function sessionManifestPath(sessionId) {
+function sessionManifestPath(sessionId, dir = socketsDir()) {
   if (!isSafeId(sessionId)) throw new Error("invalid session id");
-  return join2(socketsDir(), `session-${sessionId}.json`);
+  return join2(dir, `session-${sessionId}.json`);
 }
 function chooseSocketPath() {
   if (IS_WINDOWS) {
@@ -36459,7 +36459,7 @@ function sweepStaleManifests() {
   let removed = 0;
   let entries;
   try {
-    entries = readdirSync(socketsDir());
+    entries = readdirSync2(socketsDir());
   } catch {
     return 0;
   }
@@ -36655,7 +36655,7 @@ var IpcServer = class {
 };
 
 // src/membership.ts
-import { readFileSync as readFileSync2, readdirSync as readdirSync2, statSync, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { readFileSync as readFileSync2, readdirSync as readdirSync3, statSync, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join3 } from "node:path";
 var REJOIN_MAX_AGE_MS = 12 * 60 * 60 * 1e3;
 var FILE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
@@ -36703,7 +36703,7 @@ function sweepOldFiles(now = Date.now()) {
   ]) {
     let names;
     try {
-      names = readdirSync2(dir);
+      names = readdirSync3(dir);
     } catch {
       continue;
     }
@@ -44850,6 +44850,10 @@ var Room = class {
   offlineSince = /* @__PURE__ */ new Map();
   /** Locks taken in PreToolUse whose edit has not been confirmed yet. */
   pending = /* @__PURE__ */ new Set();
+  /** My own record. This copy is the source of truth: if the document ever
+   *  disagrees (a concurrent write from an earlier session of mine, or a
+   *  peer overwriting my entry), the document is corrected from it. */
+  selfRecord;
   lastTerritoryClaimMs = 0;
   lastNoteMs = 0;
   destroyed = false;
@@ -44869,21 +44873,34 @@ var Room = class {
     this.territories = this.doc.getMap("territories");
     this.notes = this.doc.getArray("notes");
     this.presence = new Presence(this.peerId, { now: this.now });
-    this.actors.observe((event) => {
+    this.actors.observe((event, transaction) => {
       const t = this.now();
       for (const key of event.keysChanged) this.seenAt.set(key, t);
+      if (!transaction.local && event.keysChanged.has(this.peerId)) queueMicrotask(() => this.reassertSelf());
     });
     this.doc.on("update", () => this.emitChange());
     this.presence.onChange(() => this.emitChange());
+    const t0 = this.now();
+    this.selfRecord = this.blankSelf(t0);
     this.doc.transact(() => {
       const meta3 = this.doc.getMap("meta");
       const cur = meta3.get("schema_version");
       if (typeof cur !== "number" || cur < SCHEMA_VERSION) meta3.set("schema_version", SCHEMA_VERSION);
-      const t = this.now();
-      const existing = readActor(this.peerId, this.actors.get(this.peerId));
-      const base = existing ?? this.blankSelf(t);
-      this.actors.set(this.peerId, { ...base, name: this.name, left_at_ms: 0, status: "idle", status_since_ms: t, updated_at_ms: t, client_version: this.clientVersion });
+      this.actors.set(this.peerId, this.selfRecord);
     });
+  }
+  /** Called when someone else's write landed on my record. A resumed session
+   *  reuses its peer id, so the usual cause is my own earlier record arriving
+   *  from a teammate: keep its join time (labels stay stable) and put the
+   *  current state back on top. */
+  reassertSelf() {
+    if (this.destroyed) return;
+    const stored = readActor(this.peerId, this.actors.get(this.peerId));
+    if (stored && stored.joined_at_ms > 0 && stored.joined_at_ms < this.selfRecord.joined_at_ms) {
+      this.selfRecord = { ...this.selfRecord, joined_at_ms: stored.joined_at_ms };
+    }
+    if (stored && JSON.stringify(stored) === JSON.stringify(this.selfRecord)) return;
+    this.doc.transact(() => this.actors.set(this.peerId, this.selfRecord));
   }
   setSessionId(sessionId) {
     this.sessionId = sessionId;
@@ -44921,7 +44938,7 @@ var Room = class {
     };
   }
   self() {
-    return readActor(this.peerId, this.actors.get(this.peerId)) ?? this.blankSelf(this.now());
+    return this.selfRecord;
   }
   // ---------- presence ----------
   onlinePeerIds() {
@@ -44948,21 +44965,18 @@ var Room = class {
    *  the document was updated. */
   updateSelf(mutate) {
     if (this.destroyed) return false;
-    let changed = false;
-    this.doc.transact(() => {
-      const before = this.self();
-      const after = structuredClone(before);
-      const redactions = mutate(after) ?? 0;
-      after.id = this.peerId;
-      after.name = this.name;
-      after.redactions_count = before.redactions_count + redactions;
-      const strip = (r) => JSON.stringify({ ...r, updated_at_ms: 0 });
-      if (strip(before) === strip(after) && this.actors.has(this.peerId)) return;
-      after.updated_at_ms = this.now();
-      this.actors.set(this.peerId, after);
-      changed = true;
-    });
-    return changed;
+    const before = this.selfRecord;
+    const after = structuredClone(before);
+    const redactions = mutate(after) ?? 0;
+    after.id = this.peerId;
+    after.name = this.name;
+    after.redactions_count = before.redactions_count + redactions;
+    const strip = (r) => JSON.stringify({ ...r, updated_at_ms: 0 });
+    if (strip(before) === strip(after)) return false;
+    after.updated_at_ms = this.now();
+    this.selfRecord = readActor(this.peerId, after) ?? after;
+    this.doc.transact(() => this.actors.set(this.peerId, this.selfRecord));
+    return true;
   }
   setFocus(focus) {
     const s = this.scrub("focus", focus, LIMITS.focus);
@@ -49486,7 +49500,6 @@ var DEFAULT_RELAYS = Object.freeze([
   "wss://relay.primal.net",
   "wss://nostr.mom",
   "wss://relay.nostr.net",
-  "wss://nostr.bitcoiner.social",
   "wss://purplerelay.com",
   "wss://offchain.pub",
   "wss://relay.snort.social",
@@ -49496,6 +49509,7 @@ var TARGET_RELAYS = 3;
 var BACKOFF_MIN_MS = 1e3;
 var BACKOFF_MAX_MS = 6e4;
 var FAILURES_BEFORE_SPARE = 2;
+var REFUSALS_BEFORE_GIVING_UP = 3;
 var SEEN_IDS_MAX = 4e3;
 var SILENT_PUBLISHES_BEFORE_RECONNECT = 4;
 var MAX_EVENT_CONTENT = 9e4;
@@ -49607,6 +49621,11 @@ var RelayConn = class {
         } else {
           this.rejected += 1;
           this.lastRejectReason = typeof msg[3] === "string" ? msg[3].slice(0, 200) : "rejected";
+          if (this.accepted === 0 && this.rejected >= REFUSALS_BEFORE_GIVING_UP) {
+            this.lastError = `refuses our events: ${this.lastRejectReason}`;
+            this.close();
+            this.bus.relayRefused();
+          }
         }
         return;
       }
@@ -49725,6 +49744,15 @@ var NostrBus = class {
       }
     }
   }
+  /** A relay turned out to reject everything we send (an allowlist, a paid
+   *  tier, a policy against unknown keys). Replace it. */
+  relayRefused() {
+    if (this.stopped || this.nextSpare >= this.candidates.length) return;
+    const spare = new RelayConn(this.candidates[this.nextSpare], this);
+    this.nextSpare += 1;
+    this.conns.push(spare);
+    spare.connect();
+  }
   deliver(ev) {
     if (this.stopped || !this.handlers) return;
     if (ev.pubkey === this.pubkey) return;
@@ -49805,9 +49833,10 @@ var T_SYNC = 3;
 var T_BYE = 4;
 var T_CHUNK = 5;
 var HEARTBEAT_MS = 2e4;
-var UPDATE_DEBOUNCE_MS = 80;
+var UPDATE_DEBOUNCE_MS = 30;
 var SYNC_REPLY_MIN_INTERVAL_MS = 1500;
 var STATE_MIN_INTERVAL_MS = 1500;
+var STATE_REQUEST_MIN_INTERVAL_MS = 300;
 var CHUNK_PAYLOAD_BYTES = MAX_BLOB_BYTES - 400;
 var MAX_REASSEMBLY_BYTES = 8 * 1024 * 1024;
 var REASSEMBLY_TTL_MS = 3e4;
@@ -49966,10 +49995,10 @@ var RoomSync = class {
   }
   /** Announce our state vector. `force` bypasses the rate limit, for the
    *  heartbeat and for a fresh connection. */
-  sendState(force = false) {
+  sendState(force = false, minIntervalMs = STATE_MIN_INTERVAL_MS) {
     if (this.stopped) return;
     const t = this.now();
-    const wait = STATE_MIN_INTERVAL_MS - (t - this.lastStateSentMs);
+    const wait = minIntervalMs - (t - this.lastStateSentMs);
     if (!force && wait > 0) {
       if (!this.stateTimer) {
         this.stateTimer = setTimeout(() => {
@@ -50066,7 +50095,7 @@ var RoomSync = class {
       return;
     }
     if (theyAreBehind) this.scheduleSyncReply(from2);
-    if (iAmBehind) this.sendState(false);
+    if (iAmBehind) this.sendState(false, STATE_REQUEST_MIN_INTERVAL_MS);
   }
   /** Send `to` what it is missing, after a short random delay. In a room of
    *  several peers the delay lets the first answer land, so the newcomer's
@@ -50217,7 +50246,9 @@ var Session = class {
     this.joining = run.catch(() => void 0);
     return run;
   }
-  async enter(code, identity = {}) {
+  /** `expectPeers` is false for a room we just made up: nobody can be in it
+   *  yet, so only wait long enough to know whether a relay is reachable. */
+  async enter(code, identity = {}, expectPeers = true) {
     if (this.joined) await this.exit({ forget: true });
     const name = identity.name ?? chooseName(this.config.actorName, await gitUserName(this.cwd));
     const keys2 = await deriveRoomKeys(code);
@@ -50255,8 +50286,12 @@ var Session = class {
       this.gitTimer = setInterval(() => this.pollGit(), GIT_POLL_MS);
       this.gitTimer.unref?.();
     }
-    await Promise.all([this.refreshGit({ commits: true }), sync.waitForPeer(this.peerWaitMs)]);
+    await Promise.all([this.refreshGit({ commits: true }), expectPeers ? sync.waitForPeer(this.peerWaitMs) : this.waitForRelay(sync, Math.min(this.peerWaitMs, 2500))]);
     return joined;
+  }
+  async waitForRelay(sync, timeoutMs) {
+    const start = Date.now();
+    while (sync.status().bus.open === 0 && Date.now() - start < timeoutMs) await new Promise((r) => setTimeout(r, 40));
   }
   /** Leave the room. `forget` also drops the saved membership, so a later
    *  resume does not walk back in. */
@@ -50701,7 +50736,7 @@ Heads up: ${clashes.join("; ")}. Tell the user before working there.` : base;
   }
   async cliCreate() {
     const code = generateRoomCode(this.config.roomCodeWords);
-    const j = await this.exclusive(() => this.enter(code));
+    const j = await this.exclusive(() => this.enter(code, {}, false));
     j.digestBase = j.room.view();
     return { text: this.joinSummary(j, true), code: 0 };
   }
@@ -50768,6 +50803,7 @@ Heads up: ${clashes.join("; ")}. Tell the user before working there.` : base;
     lines.push("Session");
     lines.push(`  session id:  ${this.sessionId ?? "(not seen yet)"}`);
     lines.push(`  directory:   ${this.cwd}`);
+    lines.push(`  data:        ${dataDir()}`);
     const repo = await this.resolver.repoFor(this.cwd).catch(() => null);
     lines.push(`  repository:  ${repo ? `${repo.id}` : "none (not inside a git repository, so files here are not shared or locked)"}`);
     if (repo) lines.push("               Teammates need this same id for file holds to line up. It comes from the origin remote.");
@@ -50807,7 +50843,7 @@ Heads up: ${clashes.join("; ")}. Tell the user before working there.` : base;
   }
   /** Open two throwaway connections on a random topic and see which relays
    *  carry a message from one to the other. */
-  async probeRelays(timeoutMs = 5e3) {
+  async probeRelays(timeoutMs = 6e3) {
     const topic = `probe${newPeerId()}`;
     const list = this.config.relays.length > 0 ? this.config.relays : DEFAULT_RELAYS;
     let a;
@@ -50828,12 +50864,17 @@ Heads up: ${clashes.join("; ")}. Tell the user before working there.` : base;
     let sent = 0;
     while (Date.now() - started < timeoutMs) {
       await new Promise((r) => setTimeout(r, 400));
-      if (a.status().open > 0 && b.status().open > 0 && sent < 3) {
+      if (a.status().open > 0 && b.status().open > 0 && sent < 6) {
         a.publish(new Uint8Array([1, 2, 3, sent]));
         sent += 1;
       }
-      const st = a.status();
-      if (got && st.relays.length > 0 && st.relays.every((r) => r.state === "open" && r.accepted + r.rejected > 0)) break;
+      const receiving = b.status().relays;
+      const settled = a.status().relays.every((r) => {
+        if (r.state !== "open") return Date.now() - started > 2500;
+        if (r.rejected > 0 && r.accepted === 0) return true;
+        return (receiving.find((x) => x.url === r.url)?.received ?? 0) > 0;
+      });
+      if (got && settled) break;
     }
     const sa = a.status();
     const sb = b.status();

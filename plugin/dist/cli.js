@@ -3881,6 +3881,10 @@ function startRelayServer(opts = {}) {
           send(["OK", id, false, "invalid: bad event"]);
           return;
         }
+        if (opts.rejectAll) {
+          send(["OK", ev.id, false, opts.rejectAll]);
+          return;
+        }
         send(["OK", ev.id, true, ""]);
         events += 1;
         const frames = /* @__PURE__ */ new Map();
@@ -3939,12 +3943,13 @@ import { readFileSync as readFileSync2 } from "node:fs";
 
 // src/ipc.ts
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync as chmodSync2, existsSync, readFileSync, readdirSync as readdirSync2, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { platform, tmpdir, userInfo } from "node:os";
 import { join as join2 } from "node:path";
 
 // src/paths.ts
+import { chmodSync, mkdirSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 var PLUGIN_NAME = "rooms";
@@ -3956,6 +3961,19 @@ function dataDir() {
 function socketsDir() {
   return join(dataDir(), "sockets");
 }
+function candidateSocketsDirs() {
+  const out2 = [socketsDir()];
+  const base = join(homedir(), ".claude", "plugins", "data");
+  try {
+    for (const name of readdirSync(base)) {
+      if (!/(^|[^a-z])rooms([^a-z]|$)/i.test(name)) continue;
+      const dir = join(base, name, "sockets");
+      if (!out2.includes(dir)) out2.push(dir);
+    }
+  } catch {
+  }
+  return out2;
+}
 function isSafeId(id) {
   return typeof id === "string" && id.length > 0 && id.length <= 128 && /^[A-Za-z0-9_.-]+$/.test(id) && !id.startsWith(".");
 }
@@ -3963,12 +3981,12 @@ function isSafeId(id) {
 // src/ipc.ts
 var IS_WINDOWS = platform() === "win32";
 var MAX_LINE_BYTES = 4 * 1024 * 1024;
-function pidManifestPath(pid) {
-  return join2(socketsDir(), `pid-${pid}.json`);
+function pidManifestPath(pid, dir = socketsDir()) {
+  return join2(dir, `pid-${pid}.json`);
 }
-function sessionManifestPath(sessionId) {
+function sessionManifestPath(sessionId, dir = socketsDir()) {
   if (!isSafeId(sessionId)) throw new Error("invalid session id");
-  return join2(socketsDir(), `session-${sessionId}.json`);
+  return join2(dir, `session-${sessionId}.json`);
 }
 function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -4030,35 +4048,51 @@ function ancestorPids(start = process.ppid, maxDepth = 12) {
   return out2;
 }
 function discoverServer(opts = {}) {
+  const dirs = candidateSocketsDirs();
   if (opts.sessionId && isSafeId(opts.sessionId)) {
-    const m = liveManifest(sessionManifestPath(opts.sessionId));
-    if (m) return { manifest: m, via: "session" };
+    for (const dir of dirs) {
+      const m = liveManifest(sessionManifestPath(opts.sessionId, dir));
+      if (m) return { manifest: m, via: "session" };
+    }
   }
+  const tried = /* @__PURE__ */ new Set();
+  const byPid = (pid) => {
+    if (!Number.isInteger(pid) || pid <= 1 || tried.has(pid)) return null;
+    tried.add(pid);
+    for (const dir of dirs) {
+      const m = liveManifest(pidManifestPath(pid, dir));
+      if (m) return { manifest: m, via: "ancestor" };
+    }
+    return null;
+  };
   for (const pid of [process.ppid, Number(process.env.CLAUDE_PID)]) {
-    if (!Number.isInteger(pid) || pid <= 1) continue;
-    const m = liveManifest(pidManifestPath(pid));
-    if (m) return { manifest: m, via: "ancestor" };
+    const hit = byPid(pid);
+    if (hit) return hit;
   }
   for (const pid of ancestorPids()) {
-    const m = liveManifest(pidManifestPath(pid));
-    if (m) return { manifest: m, via: "ancestor" };
+    const hit = byPid(pid);
+    if (hit) return hit;
   }
-  const live = listLiveServers();
-  if (live.length === 1) return { manifest: live[0], via: "only-server" };
+  if (!opts.sessionId) {
+    const live = listLiveServers();
+    if (live.length === 1) return { manifest: live[0], via: "only-server" };
+  }
   return null;
 }
 function listLiveServers() {
   const byPid = /* @__PURE__ */ new Map();
-  let entries;
-  try {
-    entries = readdirSync(socketsDir());
-  } catch {
-    return [];
-  }
-  for (const name of entries) {
-    if (!name.endsWith(".json")) continue;
-    const m = liveManifest(join2(socketsDir(), name));
-    if (m) byPid.set(m.server_pid, m);
+  for (const dir of candidateSocketsDirs()) {
+    let entries;
+    try {
+      entries = readdirSync2(dir);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      if (!name.endsWith(".json")) continue;
+      const m = liveManifest(join2(dir, name));
+      if (m) byPid.set(m.server_pid, m);
+    }
   }
   return [...byPid.values()];
 }
@@ -4127,7 +4161,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--skill") {
       flags.set("skill", "1");
-    } else if (a === "--session" || a === "--port" || a === "--host") {
+    } else if (a === "--session" || a === "--port" || a === "--host" || a === "--data") {
       flags.set(a.slice(2), argv[i + 1] ?? "");
       i += 1;
     } else if (!command) {
@@ -4191,6 +4225,8 @@ async function runRelay(flags) {
 async function main() {
   const { command, args, flags } = parseArgs(process.argv.slice(2));
   fromSkill = flags.has("skill");
+  const data = flags.get("data");
+  if (data && !data.includes("${")) process.env.CLAUDE_PLUGIN_DATA = data;
   if (!command || command === "help" || command === "--help" || command === "-h") out(usage());
   if (command === "version" || command === "--version") out(VERSION);
   if (command === "relay") return runRelay(flags);

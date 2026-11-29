@@ -2,7 +2,7 @@
 // CLAUDE_PLUGIN_DATA (set by Claude Code for hooks and MCP servers). The
 // fallback only matters for the CLI when it is run by hand outside Claude Code.
 
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -16,6 +16,26 @@ export function dataDir(): string {
 
 export function socketsDir(): string {
   return join(dataDir(), "sockets");
+}
+
+/** Every directory a server for this user might have registered in: ours
+ *  first, then the data directories of any other install of this plugin.
+ *  Claude Code sets CLAUDE_PLUGIN_DATA for hooks and MCP servers but not for
+ *  a skill's inline command or a status line command, so those callers
+ *  cannot always know the right directory up front. */
+export function candidateSocketsDirs(): string[] {
+  const out = [socketsDir()];
+  const base = join(homedir(), ".claude", "plugins", "data");
+  try {
+    for (const name of readdirSync(base)) {
+      if (!/(^|[^a-z])rooms([^a-z]|$)/i.test(name)) continue;
+      const dir = join(base, name, "sockets");
+      if (!out.includes(dir)) out.push(dir);
+    }
+  } catch {
+    // no plugin data yet
+  }
+  return out;
 }
 
 export function sessionsDir(): string {

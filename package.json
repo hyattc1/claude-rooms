@@ -11,8 +11,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --test-concurrency=4 \"tests/*.test.mjs\"",
-    "test:live": "ROOMS_LIVE=1 node --test tests/live/*.test.mjs",
+    "test": "node --test --test-force-exit --test-concurrency=4 \"tests/*.test.mjs\"",
+    "test:live": "ROOMS_LIVE=1 node --test --test-force-exit tests/live/*.test.mjs",
     "check": "npm run typecheck && npm run build && npm test",
     "verify-dist": "node scripts/build.mjs --check"
   },
