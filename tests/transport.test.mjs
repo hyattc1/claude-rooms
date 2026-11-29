@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { startRelayServer } from "../src/relay-server.ts";
@@ -55,6 +56,11 @@ test("defaults: several independent relays, all over TLS", () => {
   for (const url of DEFAULT_RELAYS) assert.match(url, /^wss:\/\/[a-z0-9.-]+$/);
   assert.equal(new Set(DEFAULT_RELAYS.map((u) => u.split(".").slice(-2).join("."))).size, DEFAULT_RELAYS.length, "no two defaults share a registrable domain");
   assert.ok(EVENT_KIND >= 20000 && EVENT_KIND < 30000, "ephemeral kind: relays forward it and do not store it");
+});
+
+test("the manifest declares exactly the hosts the default relays use", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../plugin/.claude-plugin/plugin.json", import.meta.url), "utf8"));
+  assert.deepEqual([...manifest.network.hosts].sort(), DEFAULT_RELAYS.map((u) => new URL(u).hostname).sort());
 });
 
 test("peers meet through any one relay they have in common", async (t) => {

@@ -484,6 +484,25 @@ test("the status line command reads Claude Code's JSON and prints one line", asy
   ryan.kill();
 });
 
+test("a launcher at a stable path runs the CLI for the status line", async () => {
+  const connor = await claude("connor");
+  const launcher = join(connor.dataDir, "bin", process.platform === "win32" ? "rooms.cmd" : "rooms");
+  await waitFor(() => existsSync(launcher), { what: "the launcher to be written" });
+  const doctor = await connor.cli(["doctor"]);
+  assert.ok(doctor.stdout.includes(`"command": "${launcher} statusline"`), "doctor prints the exact status line setting");
+  await connor.cli(["create"]);
+  const out = await new Promise((resolve) => {
+    const child = spawn(launcher, ["statusline"], { env: { ...process.env, CLAUDE_PLUGIN_DATA: "" }, stdio: ["pipe", "pipe", "inherit"] });
+    let text = "";
+    child.stdout.on("data", (c) => (text += c));
+    child.on("exit", () => resolve(text));
+    // Claude Code passes the session on stdin, and no plugin environment.
+    child.stdin.end(JSON.stringify({ session_id: connor.sid }));
+  });
+  assert.match(out, /^rooms: [a-z-]+ \(alone\)\n$/);
+  connor.kill();
+});
+
 test("the bundled relay command serves a room", async () => {
   const child = spawn(process.execPath, [CLI, "relay", "--port", "0"], { stdio: ["ignore", "pipe", "pipe"] });
   let out = "";

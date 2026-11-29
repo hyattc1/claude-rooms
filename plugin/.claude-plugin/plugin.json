@@ -10,7 +10,26 @@
   "repository": "https://github.com/hyattc1/claude-rooms",
   "homepage": "https://github.com/hyattc1/claude-rooms",
   "license": "MIT",
-  "keywords": ["multiplayer", "collaboration", "pair-programming", "file-locking", "presence", "yjs"],
+  "keywords": [
+    "multiplayer",
+    "collaboration",
+    "pair-programming",
+    "file-locking",
+    "presence",
+    "yjs"
+  ],
+  "network": {
+    "hosts": [
+      "nos.lol",
+      "nostr.mom",
+      "relay.nostr.net",
+      "purplerelay.com",
+      "relay.snort.social",
+      "nostr.data.haus",
+      "nostr.sathoarder.com",
+      "relay.dwadziesciajeden.pl"
+    ]
+  },
   "userConfig": {
     "actor_name": {
       "type": "string",
@@ -21,7 +40,12 @@
       "type": "string",
       "title": "When a teammate is editing a file",
       "description": "enforce: block your agent's edit and tell it who has the file. ask: pause and let you decide. warn: allow the edit with a warning. off: no file coordination.",
-      "options": ["enforce", "ask", "warn", "off"],
+      "options": [
+        "enforce",
+        "ask",
+        "warn",
+        "off"
+      ],
       "default": "enforce"
     },
     "lock_ttl_minutes": {
@@ -61,7 +85,9 @@
   "mcpServers": {
     "rooms": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/dist/server.js"],
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/dist/server.js"
+      ],
       "env": {
         "CLAUDE_PLUGIN_OPTION_ACTOR_NAME": "${user_config.actor_name}",
         "CLAUDE_PLUGIN_OPTION_LOCK_MODE": "${user_config.lock_mode}",

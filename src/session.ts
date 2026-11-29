@@ -112,6 +112,8 @@ export class Session {
   private readonly resolver = new RepoResolver();
 
   sessionId: string | null = null;
+  /** Stable path of the CLI launcher, set by the server once written. */
+  launcherPath: string | null = null;
   cwd: string;
   config: Config;
   private joined: Joined | null = null;
@@ -905,6 +907,11 @@ export class Session {
     }
     lines.push("");
     lines.push(problem ? `Problem: ${problem}` : j ? "Everything looks healthy." : "Everything looks healthy. Start with /rooms:create or /rooms:join <code>.");
+    if (this.launcherPath) {
+      lines.push("");
+      lines.push("Optional status line. Add to ~/.claude/settings.json:");
+      lines.push(`  "statusLine": { "type": "command", "command": "${this.launcherPath.replace(/\\/g, "\\\\")} statusline" }`);
+    }
     return lines.join("\n");
   }
 
