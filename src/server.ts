@@ -84,27 +84,36 @@ async function main(): Promise<void> {
     if (typeof sessionId === "string" && sessionId) ipc.bindSession(sessionId);
   };
 
+  /** Is this caller part of the Claude Code process that started us? A
+   *  Claude Code launched from inside ours (`claude -p` from the Bash tool)
+   *  is a different session with a different owner. Its events must not
+   *  touch this terminal's room: its SessionEnd would otherwise take us out
+   *  of the room, and its SessionStart would hand it our room's context. */
+  const ours = (claudePid: unknown): boolean => typeof claudePid !== "number" || claudePid === process.ppid;
+
   ipc.on<HookPayload>("hook", async (p) => {
-    if (!p || typeof p.event !== "string") return null;
+    if (!p || typeof p.event !== "string" || !ours(p.claude_pid)) return null;
     bind(p.session_id);
     return session.handleHook(p);
   });
 
   ipc.on<CliRequest>("cli", async (req) => {
     if (!req || typeof req.command !== "string") return { text: "bad request", code: 2 };
+    if (!ours(req.claude_pid)) return { text: "claude-rooms: this command reached the server of a different Claude Code session, which ignored it.", code: 1 };
     bind(req.session_id);
     return session.handleCli(req);
   });
 
   // Long poll used by the asyncRewake Stop hook. Answers at once unless the
   // user opted in to being woken.
-  ipc.on<{ session_id?: string; timeout_ms?: number }>("wait_wake", async (p) => {
+  ipc.on<{ session_id?: string; timeout_ms?: number; claude_pid?: number }>("wait_wake", async (p) => {
+    if (!ours(p?.claude_pid)) return { text: null };
     bind(p?.session_id);
     const timeout = Math.min(Math.max(Number(p?.timeout_ms) || 0, 1000), 6 * 60 * 60 * 1000);
     return { text: await session.waitForWake(timeout) };
   });
 
-  ipc.on("ping", () => ({ version: VERSION, pid: process.pid, in_room: session.inRoom, session_id: session.sessionId }));
+  ipc.on("ping", () => ({ version: VERSION, pid: process.pid, ppid: process.ppid, in_room: session.inRoom, session_id: session.sessionId }));
 
   await ipc.start();
   try {

@@ -42,10 +42,6 @@ export function sessionsDir(): string {
   return join(dataDir(), "sessions");
 }
 
-export function logsDir(): string {
-  return join(dataDir(), "logs");
-}
-
 /** Create a directory that only the current user can read. Best effort on
  *  platforms where chmod is a no-op. */
 export function ensurePrivateDir(dir: string): void {

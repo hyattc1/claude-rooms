@@ -23,6 +23,7 @@ import { createHash, randomBytes } from "node:crypto";
 
 import { schnorr } from "@noble/curves/secp256k1";
 
+import { cleanText } from "../sanitize.ts";
 import type { Bus, BusHandlers, BusStatus, RelayStatus } from "./types.ts";
 
 /** Ephemeral range, and not a kind any published NIP assigns a meaning to. */
@@ -58,10 +59,12 @@ const REFUSALS_BEFORE_GIVING_UP = 3;
 /** A relay that took our events and then starts refusing them (a quota for
  *  unknown keys) is dropped after this many refusals in a row. */
 const CONSECUTIVE_REFUSALS_BEFORE_GIVING_UP = 4;
-const SEEN_IDS_MAX = 4000;
-/** A relay that has swallowed this many of our events without echoing any
- *  back is treated as dead and reconnected. */
-const SILENT_PUBLISHES_BEFORE_RECONNECT = 4;
+/** A relay that has not reacted to anything we sent for this long is
+ *  treated as dead and reconnected. */
+const RELAY_SILENCE_MS = 25_000;
+/** A relay that refuses our events is left alone for this long, then tried
+ *  again. Refusals are often a rate limit or a policy that changes. */
+const REFUSED_RETRY_MS = 10 * 60_000;
 const MAX_EVENT_CONTENT = 90_000;
 
 /** Order relays so every peer in a room prefers the same ones, while
@@ -105,8 +108,9 @@ class RelayConn {
   connectedSinceMs = 0;
   failures = 0;
   private refusalsInARow = 0;
-  /** Events sent since this relay last delivered anything to us. */
-  publishesSinceInbound = 0;
+  /** When we sent the oldest event this relay has not reacted to in any
+   *  way, or 0 if it is up to date. */
+  private waitingSince = 0;
 
   private ws: WebSocketLike | null = null;
   private retry: NodeJS.Timeout | null = null;
@@ -144,7 +148,7 @@ class RelayConn {
       clearTimeout(connectTimer);
       this.state = "open";
       this.connectedSinceMs = Date.now();
-      this.publishesSinceInbound = 0;
+      this.waitingSince = 0;
       try {
         // `since` keeps a relay that does store ephemeral events from
         // replaying old ones at us.
@@ -225,7 +229,7 @@ class RelayConn {
         const ev = msg[2] as Partial<NostrEvent> | undefined;
         if (msg[1] !== SUB_ID || !ev || typeof ev.id !== "string" || typeof ev.content !== "string") return;
         this.received += 1;
-        this.publishesSinceInbound = 0;
+        this.waitingSince = 0;
         this.failures = 0;
         this.bus.deliver(ev as NostrEvent);
         return;
@@ -233,32 +237,32 @@ class RelayConn {
       case "OK": {
         // Any reply proves the socket is alive, whether or not this relay
         // echoes our own events back to us.
-        this.publishesSinceInbound = 0;
+        this.waitingSince = 0;
         if (msg[2] === true) {
           this.accepted += 1;
           this.refusalsInARow = 0;
         } else {
           this.rejected += 1;
           this.refusalsInARow += 1;
-          this.lastRejectReason = typeof msg[3] === "string" ? msg[3].slice(0, 200) : "rejected";
+          this.lastRejectReason = cleanText(msg[3], 160) || "rejected";
           // A relay that has never taken an event from us is not going to
           // start, and one that has stopped is not going to resume soon.
           // Stop using it and let a spare take its place.
           if ((this.accepted === 0 && this.rejected >= REFUSALS_BEFORE_GIVING_UP) || this.refusalsInARow >= CONSECUTIVE_REFUSALS_BEFORE_GIVING_UP) {
             this.lastError = `refuses our events: ${this.lastRejectReason}`;
-            this.close();
+            this.park(REFUSED_RETRY_MS);
             this.bus.relayRefused();
           }
         }
         return;
       }
       case "NOTICE": {
-        if (typeof msg[1] === "string") this.lastError = `notice: ${msg[1].slice(0, 200)}`;
+        if (typeof msg[1] === "string") this.lastError = `notice: ${cleanText(msg[1], 160)}`;
         return;
       }
       case "CLOSED": {
         // The relay dropped our subscription. Start over.
-        this.lastError = `subscription closed: ${typeof msg[2] === "string" ? msg[2].slice(0, 200) : ""}`;
+        this.lastError = `subscription closed: ${cleanText(msg[2], 160)}`;
         this.reconnect();
         return;
       }
@@ -270,17 +274,21 @@ class RelayConn {
   send(event: NostrEvent): void {
     const ws = this.ws;
     if (!ws || this.state !== "open") return;
-    try {
-      ws.send(JSON.stringify(["EVENT", event]));
-      this.publishesSinceInbound += 1;
-    } catch (e) {
-      this.lastError = e instanceof Error ? e.message : String(e);
-    }
-    // A healthy relay answers every event with OK. Sustained silence means
-    // the socket is dead without knowing it.
-    if (this.publishesSinceInbound >= SILENT_PUBLISHES_BEFORE_RECONNECT) {
+    // A healthy relay answers every event with OK. If it has said nothing
+    // at all since an event we sent a good while ago, the socket is dead
+    // without knowing it. Measured in time, not in events: several events in
+    // one burst is normal and proves nothing.
+    const now = Date.now();
+    if (this.waitingSince > 0 && now - this.waitingSince > RELAY_SILENCE_MS) {
       this.lastError = "no traffic from relay, reconnecting";
       this.reconnect();
+      return;
+    }
+    try {
+      ws.send(JSON.stringify(["EVENT", event]));
+      if (this.waitingSince === 0) this.waitingSince = now;
+    } catch (e) {
+      this.lastError = e instanceof Error ? e.message : String(e);
     }
   }
 
@@ -293,6 +301,28 @@ class RelayConn {
       // ignore
     }
     this.onDown();
+  }
+
+  /** Stop using this relay for a while, then start over with it. */
+  private park(ms: number): void {
+    const ws = this.ws;
+    this.ws = null;
+    this.state = "closed";
+    try {
+      ws?.close();
+    } catch {
+      // ignore
+    }
+    if (this.retry) clearTimeout(this.retry);
+    this.retry = setTimeout(() => {
+      this.retry = null;
+      this.accepted = 0;
+      this.rejected = 0;
+      this.refusalsInARow = 0;
+      this.backoffMs = BACKOFF_MIN_MS;
+      this.connect();
+    }, ms);
+    this.retry.unref?.();
   }
 
   close(): void {
@@ -323,7 +353,7 @@ class RelayConn {
       rejected: this.rejected,
       last_reject_reason: this.lastRejectReason,
       received: this.received,
-      last_error: this.lastError,
+      last_error: cleanText(this.lastError, 200),
       connected_since_ms: this.state === "open" ? this.connectedSinceMs : 0,
     };
   }
@@ -348,7 +378,6 @@ export class NostrBus implements Bus {
   private handlers: BusHandlers | null = null;
   private readonly secretKey: Uint8Array;
   private readonly pubkey: string;
-  private readonly seen = new Set<string>();
   private stopped = false;
 
   constructor(opts: NostrBusOpts) {
@@ -410,16 +439,6 @@ export class NostrBus implements Bus {
   deliver(ev: NostrEvent): void {
     if (this.stopped || !this.handlers) return;
     if (ev.pubkey === this.pubkey) return; // our own echo
-    if (this.seen.has(ev.id)) return; // same event via another relay
-    this.seen.add(ev.id);
-    if (this.seen.size > SEEN_IDS_MAX) {
-      // Drop the oldest half. Sets iterate in insertion order.
-      let drop = SEEN_IDS_MAX / 2;
-      for (const id of this.seen) {
-        this.seen.delete(id);
-        if ((drop -= 1) <= 0) break;
-      }
-    }
     if (ev.content.length > MAX_EVENT_CONTENT) return;
     let blob: Buffer;
     try {
@@ -427,8 +446,10 @@ export class NostrBus implements Bus {
     } catch {
       return;
     }
-    // No signature check: the relay is not trusted either way, and the
-    // sealed payload authenticates itself against the room key.
+    // No signature check and no de-duplication by event id here. The relay
+    // is not trusted, so neither field means anything until the sealed
+    // payload has authenticated against the room key. The sync layer drops
+    // repeats after that.
     this.handlers.onBlob(blob);
   }
 

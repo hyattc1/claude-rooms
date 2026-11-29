@@ -19,7 +19,7 @@ import { WORDLIST } from "./wordlist.ts";
 
 /** Bump when the wire format changes incompatibly. Peers on different
  *  versions derive different topics and simply never meet. */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 const ROOM_CODE_RE = /^[a-z]{3,8}(?:-[a-z]{3,8}){1,7}$/;
 

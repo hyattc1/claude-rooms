@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.0.1
+
+Fixes from an independent review of 2.0.0 and from more testing against the real Claude Code binary and the public relays. The wire format changed, so everyone in a room needs 2.0.1.
+
+### Security
+
+- **A teammate could freeze every other member's server with one territory pattern.** Patterns were compiled to regular expressions, and a short hostile one backtracked exponentially. Matching is now a single pass with no regular expression, and patterns are reduced to a small safe character set.
+- **A lock's key reached the agent's context unvalidated**, newlines included, under any teammate's name. Keys that do not survive cleaning unchanged are now ignored.
+- **Branch and repository names were shown outside quotes** and could carry a sentence, including into the message that blocks an edit. They are now restricted to ref characters.
+- **A relay could replay an old goodbye** to make a live peer look gone, letting a teammate walk over its holds. Frames now carry a run id and a sequence number inside the seal.
+- **A relay could make a genuine message be discarded** by sending junk with the same event id first. Repeats are now recognized only after a message has decrypted.
+- **Invented sender names made every member broadcast the whole document.** Only peers with a record in the room are answered, bookkeeping per sender is bounded, and when several members could answer a newcomer, the rest stand down once one has.
+- **A room code pasted into `/rooms:join` was interpolated into a shell command**, so one carrying `$(...)` would have run. What the user types now reaches the CLI through a quoted here-document and is never interpreted.
+- The room code no longer appears in the agent's context, in status bar text, or in `/rooms:doctor` output, so it does not end up in transcripts and bug reports. `/rooms:status` still shows it.
+- Text from relays is cleaned before `/rooms:doctor` prints it. The Unicode tag block is stripped from teammate text. The socket fallback directory's ownership is checked.
+
+### Fixed
+
+- **A Claude Code started from inside another** (`claude -p` from the Bash tool) reached the outer session's server, was given its room context, and took it out of the room when it ended. A caller now talks only to the server of its own Claude Code process.
+- **A hold taken while `git status` was running could be released by that stale result**, letting a teammate edit the same file. A snapshot can now only release holds older than itself.
+- **Edits in a linked worktree lost their hold** at the next refresh, because the main checkout was clean. Holds are judged against the working tree they were taken in.
+- **`/rooms:take` evaporated** at the taker's next refresh, leaving the file held by nobody. A taken file is kept until the taker has changed it.
+- **A slow or failed `git status` wiped the shared git state** and stopped holds being released on commit. The last good state is kept.
+- **Two sessions in the same directory** saw each other's edits as outside changes, raised false conflict alerts, and could block each other. They are recognized as sharing a working tree.
+- **A burst of messages tore down every relay connection**, so a room over about 119 KB could never sync a newcomer. Dead connections are detected by elapsed time, and large syncs are paced.
+- A newcomer treated holds as abandoned until it had heard from each holder directly, up to 20 seconds. Peers announce themselves to newcomers at once, and holders are assumed present for the first 45 seconds.
+- Holds cleared while a peer was unreachable (a sleeping laptop) are put back when it returns.
+- An edit the user approved in `ask` mode was reported as a collision.
+- A hold taken for an edit that was then interrupted is released at the next prompt.
+- People who left hours ago showed as "left just now" to each newcomer and took the plain name, so the live `connor` appeared as `connor-4`.
+- A relay that refused a few events was dropped for good. It is now retried after ten minutes.
+- On a case-insensitive filesystem, `src/Auth.ts` and `src/auth.ts` were different files.
+
 ## 2.0.0
 
 A rewrite. Version 1 had stopped working in three independent ways: every public y-webrtc signaling server had shut down, so two peers could not find each other; the compiled code was gitignored, so a marketplace install contained nothing to run; and Claude Code now rejects plugin names that begin with `claude-`. Version 2 does not interoperate with version 1.

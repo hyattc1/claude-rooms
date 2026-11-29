@@ -9,7 +9,7 @@
 
 import { readFileSync } from "node:fs";
 
-import { callServer, discoverServer, listLiveServers, IpcError } from "./ipc.ts";
+import { callServer, claudePidFromEnv, discoverServer, listLiveServers, IpcError } from "./ipc.ts";
 import { dataDir } from "./paths.ts";
 import type { CliResponse } from "./session.ts";
 import { VERSION } from "./version.ts";
@@ -34,6 +34,8 @@ function parseArgs(argv: string[]): { command: string; args: string[]; flags: Ma
     const a = argv[i];
     if (a === "--skill") {
       flags.set("skill", "1");
+    } else if (a === "--stdin-args") {
+      flags.set("stdin-args", "1");
     } else if (a === "--session" || a === "--port" || a === "--host" || a === "--data") {
       flags.set(a.slice(2), argv[i + 1] ?? "");
       i += 1;
@@ -105,6 +107,20 @@ async function runRelay(flags: Map<string, string>): Promise<void> {
 async function main(): Promise<void> {
   const { command, args, flags } = parseArgs(process.argv.slice(2));
   fromSkill = flags.has("skill");
+  // A slash command hands over what the user typed on stdin, through a
+  // quoted here-document, so the shell never interprets any of it. Typed
+  // text on a command line would be: a room code pasted from a chat could
+  // carry `$(...)`.
+  if (flags.has("stdin-args")) {
+    let typed = "";
+    try {
+      typed = readFileSync(0, "utf8");
+    } catch {
+      // no stdin
+    }
+    const line = typed.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+    if (line) args.push(line.slice(0, 2000));
+  }
   // A slash command passes the plugin's data directory explicitly, because
   // its inline command does not inherit CLAUDE_PLUGIN_DATA.
   const data = flags.get("data");
@@ -119,6 +135,10 @@ async function main(): Promise<void> {
   // fill it in. Fall back to discovery by process ancestry.
   if (sessionId && sessionId.includes("${")) sessionId = undefined;
   let cwd = process.cwd();
+  // Claude Code names itself to the commands it runs. By hand there is no
+  // such name, and walking up the process tree is the next best thing.
+  const claudePid = claudePidFromEnv();
+  const find = { claudePid, walkAncestors: true } as const;
 
   if (command === "statusline") {
     // Claude Code pipes session details to a status line command on stdin.
@@ -129,22 +149,25 @@ async function main(): Promise<void> {
     } catch {
       // run by hand, no stdin
     }
-    const res = await callServer<CliResponse>("cli", { command, session_id: sessionId, cwd }, { sessionId, timeoutMs: 800 });
+    const res = await callServer<CliResponse>("cli", { command, session_id: sessionId, cwd, claude_pid: claudePid ?? undefined }, { sessionId, ...find, timeoutMs: 800 });
     out(res?.text ?? "");
   }
 
   const timeoutMs = command === "doctor" ? 15000 : command === "create" || command === "join" ? 12000 : 5000;
   let res: CliResponse | null;
   try {
-    res = await callServer<CliResponse>("cli", { command, args, session_id: sessionId, cwd }, { sessionId, timeoutMs, throwOnError: true });
+    res = await callServer<CliResponse>("cli", { command, args, session_id: sessionId, cwd, claude_pid: claudePid ?? undefined }, { sessionId, ...find, timeoutMs, throwOnError: true });
   } catch (e) {
     out(`claude-rooms: ${e instanceof IpcError ? e.message : String(e)}`, 1);
   }
   if (!res) out(unreachable(sessionId), 1);
   let textOut = res.text;
   if (command === "doctor") {
-    const found = discoverServer({ sessionId });
-    if (found) textOut += `\n\nReached the server (pid ${found.manifest.server_pid}) by ${found.via === "session" ? "session id" : found.via === "ancestor" ? "process ancestry" : "being the only one running"}.`;
+    const found = discoverServer({ sessionId, ...find });
+    if (found) {
+      const how = found.via === "session" ? "session id" : found.via === "ancestor" ? (claudePid ? "its Claude Code process id" : "process ancestry") : "being the only one running";
+      textOut += `\n\nReached the server (pid ${found.manifest.server_pid}) by ${how}.`;
+    }
   }
   out(textOut, res.code);
 }

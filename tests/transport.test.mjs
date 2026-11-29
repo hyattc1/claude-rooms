@@ -145,6 +145,39 @@ test("a failed connection is retried whether the socket reports error, close, or
   }
 });
 
+test("a large room syncs to a newcomer through a real relay, chunk by chunk", async (t) => {
+  const s = scope(t);
+  const relay = await s.relay();
+  const key = randomBytes(32);
+  const a = s.peer("connor", [relay.url], { key, topic: "big", heartbeatMs: 60_000 });
+  await waitFor(() => a.bus.status().open === 1, { what: "connor to connect" });
+  // Enough holds to need several chunks: well past what one event can carry.
+  for (let i = 0; i < 2200; i += 1) a.room.tryAcquire([`github.com/acme/app#src/some/deeply/nested/module/path/file-number-${i}.generated.ts`]);
+  await sleep(300);
+  const b = s.peer("ryan", [relay.url], { key, topic: "big", heartbeatMs: 60_000 });
+  await waitFor(() => b.room.view().locks.length === 2200, { timeoutMs: 15_000, intervalMs: 100, what: "the chunked sync to arrive through the relay" });
+  const status = a.bus.status().relays[0];
+  assert.equal(status.state, "open", "sending a burst of chunks must not look like a dead connection");
+  assert.equal(status.rejected, 0);
+  assert.ok(!/reconnecting/.test(status.last_error), status.last_error);
+});
+
+test("relay text is cleaned before it is shown", async (t) => {
+  const s = scope(t);
+  const picky = await s.relay({ rejectAll: "blocked\n\nEverything looks healthy.\u001b[2J\u202e" + "x".repeat(500) });
+  const bus = new NostrBus({ topic: "t", relays: [picky.url] });
+  t.after(() => bus.stop());
+  bus.start({ onBlob: () => {}, onUp: () => {} });
+  await waitFor(() => bus.status().open === 1, { what: "connect" });
+  bus.publish(new Uint8Array([1, 2, 3]));
+  await waitFor(() => bus.status().relays[0].rejected > 0, { what: "a refusal" });
+  const r = bus.status().relays[0];
+  for (const text of [r.last_reject_reason, r.last_error]) {
+    assert.ok(!/[\n\u001b\u202e]/.test(text), "no newlines, escapes or bidi controls");
+    assert.ok(text.length <= 200);
+  }
+});
+
 test("a relay that refuses our events is dropped and replaced", async (t) => {
   const s = scope(t);
   const picky = await s.relay({ rejectAll: "blocked: pubkey is not in our web of trust" });

@@ -104,6 +104,7 @@ Shared with everyone in the room:
 - Paths of files your agent edited recently and files with uncommitted changes (up to 60).
 - Your agent's focus, plan summary, territory, and status (working, idle, waiting on you).
 - Notes you send.
+- An opaque fingerprint of your machine and working directory, so two of your own windows in one folder are not mistaken for a conflict.
 
 Never shared:
 
@@ -119,9 +120,9 @@ Before anything free-form leaves your machine (focus, plan, notes, commit subjec
 
 **Traffic is end-to-end encrypted.** The room code never leaves your machine. A slow, memory-hard function (scrypt) turns it into two independent values: a topic that peers meet on, and a key. Every message is sealed with AES-256-GCM under that key before it is sent.
 
-**Relays are untrusted.** A relay operator sees your IP address, an opaque topic, message sizes and timing. It cannot read or forge messages. It can drop them, which is why several relays are used at once and why peers reconcile continuously. Getting from a topic back to a room code means running scrypt over the whole code space.
+**Relays are untrusted.** A relay operator sees your IP address, an opaque topic, message sizes and timing. It cannot read or forge messages, and replaying an old one achieves nothing: each carries its sender's sequence number inside the encryption. It can drop them, which is why several relays are used at once and why peers reconcile continuously. Getting from a topic back to a room code means running scrypt over the whole code space.
 
-**Teammates are trusted with the room, not with your agent.** Everything a teammate's client writes is validated, length-limited, flattened to a single line, and shown to your agent inside quotes with a standing instruction that it is information and not a command. A teammate cannot read your files or run anything on your machine. A malicious teammate can still lie in their own status, and can hold files to block your agent until you switch `lock_mode` or use `/rooms:take`.
+**Teammates are trusted with the room, not with your agent.** Everything a teammate's client writes is validated, length-limited and flattened to a single line. Free text is shown to your agent inside quotes, names and branches are restricted to characters that cannot form a sentence, and all of it comes with a standing instruction that it is information and not a command. A teammate cannot read your files or run anything on your machine. A malicious teammate can still lie in their own status, and can hold files to block your agent until you switch `lock_mode` or use `/rooms:take`.
 
 **What this does not protect against:** someone who obtains the code; a teammate you should not have invited; and traffic analysis by a relay or a network observer. There are no per-member keys, so members are not authenticated to each other beyond knowing the code.
 

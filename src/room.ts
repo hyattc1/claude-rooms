@@ -29,7 +29,7 @@ import { Presence } from "./presence.ts";
 import { fileKey, splitFileKey, type GitSnapshot } from "./repo.ts";
 import { cleanBool, cleanInt, cleanList, cleanRelPath, cleanText, isRecord } from "./sanitize.ts";
 import { scrubSecrets } from "./scrub.ts";
-import { globsMatch } from "./territory.ts";
+import { globsMatch, normalizeGlob } from "./territory.ts";
 
 export const SCHEMA_VERSION = 3;
 
@@ -59,6 +59,9 @@ const CLOCK_SKEW_ALLOWANCE_MS = 2 * 60 * 1000;
 const OFFLINE_LOCK_GRACE_MS = 3 * 60 * 1000;
 /** Offline teammates stay visible this long so "who was here" is answerable. */
 const OFFLINE_VISIBLE_MS = 8 * 60 * 60 * 1000;
+/** Every peer sends a heartbeat every 20 seconds, so after this long a
+ *  newcomer has heard from everyone who is really there. */
+export const PRESENCE_WARM_UP_MS = 45 * 1000;
 const REASSERT_WINDOW_MS = 30_000;
 const REASSERT_MAX_PER_WINDOW = 4;
 export const DEFAULT_TERRITORY_TTL_MS = 2 * 60 * 60 * 1000;
@@ -77,6 +80,9 @@ export interface SharedGit {
   dirty_files: string[];
   dirty_truncated: boolean;
   recent_commits: string[];
+  /** Opaque fingerprint of the machine and working directory. Two sessions
+   *  with the same value are looking at the very same files. */
+  tree: string;
 }
 
 export interface RecentFile {
@@ -223,6 +229,7 @@ function readGit(raw: unknown): SharedGit | null {
     dirty_files: cleanList(raw.dirty_files, LIMITS.dirtyFiles, (v) => cleanDirtyPath(v) || null),
     dirty_truncated: cleanBool(raw.dirty_truncated),
     recent_commits: cleanList(raw.recent_commits, LIMITS.commits, (v) => cleanText(v, LIMITS.commit) || null),
+    tree: cleanText(raw.tree, 32).replace(/[^a-f0-9]/g, ""),
   };
 }
 
@@ -302,7 +309,7 @@ function readLock(raw: unknown): LockEntry | null {
 
 function readTerritory(raw: unknown): Territory | null {
   if (!isRecord(raw)) return null;
-  const globs = cleanList(raw.globs, LIMITS.globs, (v) => cleanText(v, 200) || null);
+  const globs = cleanList(raw.globs, LIMITS.globs, (v) => (typeof v === "string" ? normalizeGlob(v) : "") || null);
   const repo_id = cleanText(raw.repo_id, LIMITS.repo);
   if (globs.length === 0 || !repo_id) return null;
   return {
@@ -346,6 +353,8 @@ export interface RoomOpts {
   dataDir?: string;
   /** Injectable clock, for tests. */
   now?: () => number;
+  /** How long after creation unheard lock holders are assumed present. */
+  warmUpMs?: number;
 }
 
 export class Room {
@@ -369,8 +378,14 @@ export class Room {
   private readonly seenAt = new Map<string, number>();
   /** Local time we first noticed a lock holder was offline. */
   private readonly offlineSince = new Map<string, number>();
-  /** Locks taken in PreToolUse whose edit has not been confirmed yet. */
-  private readonly pending = new Set<string>();
+  /** My own holds. `touched` is a performance.now() reading of the last time
+   *  I took or refreshed the hold, used to tell whether a git snapshot is
+   *  older than it. `pending`: taken in PreToolUse, edit not confirmed yet.
+   *  `claimed`: taken over by hand and not yet edited. */
+  private readonly mine = new Map<string, { at_ms: number; touched: number; pending: boolean; claimed: boolean }>();
+  /** Until this performance.now() reading, lock holders we have not heard
+   *  from yet are assumed present. */
+  private warmUntil: number;
   /** My own record. This copy is the source of truth: if the document ever
    *  disagrees (a concurrent write from an earlier session of mine, or a
    *  peer overwriting my entry), the document is corrected from it. */
@@ -397,10 +412,18 @@ export class Room {
     this.territories = this.doc.getMap("territories");
     this.notes = this.doc.getArray("notes");
     this.presence = new Presence(this.peerId, { now: this.now });
+    this.warmUntil = performance.now() + (opts.warmUpMs ?? PRESENCE_WARM_UP_MS);
 
     this.actors.observe((event, transaction) => {
       const t = this.now();
-      for (const key of event.keysChanged) this.seenAt.set(key, t);
+      for (const key of event.keysChanged) {
+        // A record we are meeting for the first time, already departed, was
+        // last active when it says it was, not now. Otherwise everyone who
+        // ever left would show as "left just now" to each newcomer.
+        const rec = this.seenAt.has(key) || transaction.local ? null : readActor(key, this.actors.get(key));
+        const then = rec && (rec.left_at_ms > 0 || !this.presence.isOnline(key)) ? Math.max(rec.left_at_ms, rec.updated_at_ms) : 0;
+        this.seenAt.set(key, then > 0 ? Math.min(t, then) : t);
+      }
       if (!transaction.local && event.keysChanged.has(this.peerId)) queueMicrotask(() => this.reassertSelf());
     });
     this.doc.on("update", () => this.emitChange());
@@ -491,6 +514,15 @@ export class Room {
       if (id !== this.peerId && this.hasLeft(id)) out.delete(id);
     }
     return out;
+  }
+
+  /** Does this peer have a usable record in the room? */
+  knowsActor(peerId: string): boolean {
+    return readActor(peerId, this.actors.get(peerId)) !== null;
+  }
+
+  actorCount(): number {
+    return this.actors.size;
   }
 
   isOnline(peerId: string): boolean {
@@ -646,22 +678,32 @@ export class Room {
 
   private lockIsActive(entry: LockEntry, t: number, online: Set<string>): boolean {
     if (entry.by === this.peerId) return t - entry.at_ms <= entry.ttl_ms;
-    if (!online.has(entry.by)) return false;
+    // Just after joining we have the document but have not heard from every
+    // peer yet. Until we have had the chance to, a holder counts as present
+    // unless its own record says it left. Otherwise a newcomer would walk
+    // straight over holds it had only just learned about.
+    const present = online.has(entry.by) || (performance.now() < this.warmUntil && !this.hasLeft(entry.by));
+    if (!present) return false;
     return t - entry.at_ms <= entry.ttl_ms + CLOCK_SKEW_ALLOWANCE_MS;
   }
 
-  /** The teammate who actively holds `key`, or null. */
-  holderOf(key: string): LockEntry | null {
-    const entry = readLock(this.locks.get(key));
-    if (!entry || entry.by === this.peerId) return null;
-    return this.lockIsActive(entry, this.now(), this.onlinePeerIds()) ? entry : null;
+  private heldBy(key: string, entry: LockEntry, labels: Map<string, string>): HeldLock {
+    const holder = readActor(entry.by, this.actors.get(entry.by));
+    return { key, path: splitFileKey(key).path, by: entry.by, by_label: labels.get(entry.by) ?? "a teammate", at_ms: entry.at_ms, branch: holder?.git?.branch ?? "" };
+  }
+
+  /** Write a hold of mine to the document and to the local record of what I
+   *  hold. The local record is the source of truth for my own holds. */
+  private hold(key: string, t: number, flags: { pending: boolean; claimed: boolean }): void {
+    this.locks.set(key, { by: this.peerId, at_ms: t, ttl_ms: this.lockTtlMs } satisfies LockEntry);
+    this.mine.set(key, { at_ms: t, touched: performance.now(), pending: flags.pending, claimed: flags.claimed });
   }
 
   /** Take or refresh locks on all `keys`, or none of them if a teammate holds
    *  any. The check and the write happen in one transaction on the local
    *  document. Two peers can still both succeed if they act within the same
-   *  network round trip; the CRDT then picks one winner and lostLocks() tells
-   *  the other. */
+   *  network round trip; the CRDT then picks one winner and confirmEdit()
+   *  tells the other. */
   tryAcquire(keys: string[]): AcquireResult {
     const t = this.now();
     const online = this.onlinePeerIds();
@@ -671,23 +713,12 @@ export class Room {
     this.doc.transact(() => {
       for (const key of keys) {
         const entry = readLock(this.locks.get(key));
-        if (entry && entry.by !== this.peerId && this.lockIsActive(entry, t, online)) {
-          const holder = readActor(entry.by, this.actors.get(entry.by));
-          held.push({
-            key,
-            path: splitFileKey(key).path,
-            by: entry.by,
-            by_label: labels.get(entry.by) ?? "a teammate",
-            at_ms: entry.at_ms,
-            branch: holder?.git?.branch ?? "",
-          });
-        }
+        if (entry && entry.by !== this.peerId && this.lockIsActive(entry, t, online)) held.push(this.heldBy(key, entry, labels));
       }
       if (held.length > 0) return;
-      for (const key of keys) {
-        this.locks.set(key, { by: this.peerId, at_ms: t, ttl_ms: this.lockTtlMs } satisfies LockEntry);
-        this.pending.add(key);
-      }
+      // Pending until the edit is confirmed: the file is still clean on disk,
+      // and must not be released for that reason.
+      for (const key of keys) this.hold(key, t, { pending: true, claimed: this.mine.get(key)?.claimed ?? false });
       acquired = [...keys];
     });
     return held.length > 0 ? { ok: false, held } : { ok: true, acquired };
@@ -702,14 +733,13 @@ export class Room {
     const lost: HeldLock[] = [];
     this.doc.transact(() => {
       for (const key of keys) {
-        this.pending.delete(key);
         const entry = readLock(this.locks.get(key));
         if (entry && entry.by !== this.peerId && this.lockIsActive(entry, t, online)) {
-          const holder = readActor(entry.by, this.actors.get(entry.by));
-          lost.push({ key, path: splitFileKey(key).path, by: entry.by, by_label: labels.get(entry.by) ?? "a teammate", at_ms: entry.at_ms, branch: holder?.git?.branch ?? "" });
+          this.mine.delete(key);
+          lost.push(this.heldBy(key, entry, labels));
           continue;
         }
-        this.locks.set(key, { by: this.peerId, at_ms: t, ttl_ms: this.lockTtlMs } satisfies LockEntry);
+        this.hold(key, t, { pending: false, claimed: false });
       }
     });
     return lost;
@@ -724,10 +754,10 @@ export class Room {
     this.doc.transact(() => {
       for (const key of keys) {
         const entry = readLock(this.locks.get(key));
-        if (entry && entry.by !== this.peerId) {
-          previous.push({ key, path: splitFileKey(key).path, by: entry.by, by_label: labels.get(entry.by) ?? "a teammate", at_ms: entry.at_ms, branch: "" });
-        }
-        this.locks.set(key, { by: this.peerId, at_ms: t, ttl_ms: this.lockTtlMs } satisfies LockEntry);
+        if (entry && entry.by !== this.peerId) previous.push({ ...this.heldBy(key, entry, labels), branch: "" });
+        // Claimed: the file is clean in the taker's tree until they edit it,
+        // so the usual "clean means done" rule must not release it yet.
+        this.hold(key, t, { pending: false, claimed: true });
       }
     });
     return previous;
@@ -738,7 +768,7 @@ export class Room {
     this.doc.transact(() => {
       for (const key of keys) {
         const entry = readLock(this.locks.get(key));
-        this.pending.delete(key);
+        this.mine.delete(key);
         if (entry && entry.by === this.peerId) {
           this.locks.set(key, null);
           n += 1;
@@ -768,23 +798,39 @@ export class Room {
 
   /** A lock exists to protect uncommitted work. Once a file I locked has no
    *  uncommitted changes (committed, or reverted), the lock has done its job.
-   *  Locks whose edit is still in flight are kept unless `includePending`. */
-  releaseCleanLocks(repoId: string, dirtyFiles: readonly string[], opts: { includePending?: boolean } = {}): string[] {
+   *
+   *  `dirtyFiles` comes from a `git status` that takes time to run, so it
+   *  describes the tree as it was at `asOf` (a performance.now() reading
+   *  taken before git started). A hold touched after that is newer than the
+   *  evidence and is left alone. Holds whose edit is still in flight are kept
+   *  unless `includePending`. A hold taken over with forceAcquire is kept
+   *  until the file has actually been changed. `only` limits the pass to the
+   *  holds that belong to the working tree the status was read from. */
+  releaseCleanLocks(repoId: string, dirtyFiles: readonly string[], opts: { includePending?: boolean; asOf?: number; only?: (key: string) => boolean } = {}): string[] {
     const release: string[] = [];
     for (const [key, raw] of this.locks) {
       const entry = readLock(raw);
       if (!entry || entry.by !== this.peerId) continue;
       const parts = splitFileKey(key);
       if (parts.repoId !== repoId) continue;
-      if (this.pending.has(key) && !opts.includePending) continue;
-      if (!dirtyCovers(dirtyFiles, parts.path)) release.push(key);
+      if (opts.only && !opts.only(key)) continue;
+      const mine = this.mine.get(key);
+      if (mine && opts.asOf !== undefined && mine.touched > opts.asOf) continue;
+      const dirty = dirtyCovers(dirtyFiles, parts.path);
+      if (mine?.claimed) {
+        if (dirty) mine.claimed = false;
+        continue;
+      }
+      if (mine?.pending && !opts.includePending) continue;
+      if (!dirty) release.push(key);
     }
     this.releaseLocks(release);
     return release;
   }
 
-  /** Housekeeping, run on a timer: drop my expired locks and territory, and
-   *  clear out entries left by peers who are gone for good. */
+  /** Housekeeping, run on a timer: drop my expired locks and territory, put
+   *  back holds of mine that were cleared while I was unreachable, and clear
+   *  out entries left by peers who are gone for good. */
   sweep(): void {
     if (this.destroyed) return;
     this.presence.prune();
@@ -801,7 +847,7 @@ export class Room {
         if (entry.by === this.peerId) {
           if (t - entry.at_ms > entry.ttl_ms) {
             this.locks.set(key, null);
-            this.pending.delete(key);
+            this.mine.delete(key);
           }
           continue;
         }
@@ -813,12 +859,41 @@ export class Room {
         this.offlineSince.set(entry.by, since);
         if (t - since > OFFLINE_LOCK_GRACE_MS) this.locks.set(key, null);
       }
+      // Teammates clear a peer's holds once it has been unreachable for a
+      // while. If that peer was me (a sleeping laptop, a long outage) and the
+      // hold has not run out, it still stands: put it back, unless someone
+      // has taken the file in the meantime.
+      for (const [key, mine] of this.mine) {
+        if (t - mine.at_ms > this.lockTtlMs) {
+          this.mine.delete(key);
+          continue;
+        }
+        const entry = readLock(this.locks.get(key));
+        if (!entry) {
+          this.locks.set(key, { by: this.peerId, at_ms: mine.at_ms, ttl_ms: this.lockTtlMs } satisfies LockEntry);
+        } else if (entry.by !== this.peerId && this.lockIsActive(entry, t, online)) {
+          this.mine.delete(key);
+        }
+      }
       const mineRaw = this.territories.get(this.peerId);
       if (mineRaw != null) {
         const mine = readTerritory(mineRaw);
         if (!mine || t - mine.at_ms > mine.ttl_ms) this.territories.set(this.peerId, null);
       }
     });
+  }
+
+  /** Is a teammate working in the very same directory as me (a second
+   *  Claude Code window on this machine)? */
+  hasSameTreePeerOnline(): boolean {
+    const tree = this.selfRecord.git?.tree;
+    if (!tree) return false;
+    const online = this.onlinePeerIds();
+    for (const [id, raw] of this.actors) {
+      if (id === this.peerId || !online.has(id)) continue;
+      if (readGit((raw as { git?: unknown } | null)?.git)?.tree === tree) return true;
+    }
+    return false;
   }
 
   // ---------- territory ----------
@@ -830,7 +905,7 @@ export class Room {
     const s = this.scrub("territory.purpose", purpose, LIMITS.purpose);
     const territory: Territory = {
       repo_id: repoId,
-      globs: cleanList(globs, LIMITS.globs, (v) => cleanText(v, 200).replace(/\\/g, "/").replace(/^\.\//, "") || null),
+      globs: cleanList(globs, LIMITS.globs, (v) => (typeof v === "string" ? normalizeGlob(v) : "") || null),
       purpose: s.text,
       at_ms: t,
       ttl_ms: ttlMs,
@@ -889,7 +964,11 @@ export class Room {
       const rec = readActor(id, raw);
       if (rec) records.push(rec);
     }
-    records.sort((a, b) => a.joined_at_ms - b.joined_at_ms || (a.id < b.id ? -1 : 1));
+    // People who are here keep the plain name. A departed "connor" only gets
+    // a number if a live one is using the name.
+    const online = this.onlinePeerIds();
+    const gone = (r: ActorRecord): number => (online.has(r.id) ? 0 : 1);
+    records.sort((a, b) => gone(a) - gone(b) || a.joined_at_ms - b.joined_at_ms || (a.id < b.id ? -1 : 1));
     const used = new Map<string, number>();
     const out = new Map<string, string>();
     for (const rec of records) {
@@ -911,12 +990,15 @@ export class Room {
     for (const [key, raw] of this.locks) {
       const entry = readLock(raw);
       if (!entry || !this.lockIsActive(entry, t, online)) continue;
+      // The key itself is untrusted text. Only a key that survives cleaning
+      // unchanged is shown or handed on, so nothing raw can ride along.
       const parts = splitFileKey(key);
       const path = cleanRelPath(parts.path);
-      if (!path) continue;
+      const repoId = refText(parts.repoId, LIMITS.repo);
+      if (!path || !repoId || fileKey(repoId, path) !== key) continue;
       locks.push({
         key,
-        repo_id: cleanText(parts.repoId, LIMITS.repo),
+        repo_id: repoId,
         path,
         by: entry.by,
         by_label: labels.get(entry.by) ?? "unknown",
@@ -981,7 +1063,10 @@ export class Room {
     for (const f of me.recent_files) if (f.repo_id === myGit.repo_id) myFiles.add(f.path);
     for (const mate of teammates) {
       if (!mate.online) continue;
-      if (mate.git && mate.git.repo_id === myGit.repo_id) {
+      // A second window in the same directory sees the same uncommitted
+      // files I do. That is not an overlap.
+      const sameTree = !!myGit.tree && mate.git?.tree === myGit.tree;
+      if (!sameTree && mate.git && mate.git.repo_id === myGit.repo_id) {
         for (const f of myGit.dirty_files) {
           if (f.endsWith("/")) continue;
           if (dirtyCovers(mate.git.dirty_files, f)) {
@@ -1011,7 +1096,8 @@ export class Room {
       const territory_of: Array<{ label: string; purpose: string }> = [];
       for (const mate of v.teammates) {
         if (!mate.online) continue;
-        if (mate.git && mate.git.repo_id === f.repo_id && dirtyCovers(mate.git.dirty_files, f.path)) dirty_by.push({ label: mate.label, branch: mate.git.branch });
+        const sameTree = !!v.me.git?.tree && mate.git?.tree === v.me.git.tree;
+        if (!sameTree && mate.git && mate.git.repo_id === f.repo_id && dirtyCovers(mate.git.dirty_files, f.path)) dirty_by.push({ label: mate.label, branch: mate.git.branch });
         if (mate.territory && mate.territory.repo_id === f.repo_id && globsMatch(f.path, mate.territory.globs)) territory_of.push({ label: mate.label, purpose: mate.territory.purpose });
       }
       return { repo_id: f.repo_id, path: f.path, lock, dirty_by, territory_of };

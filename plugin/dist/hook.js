@@ -23,7 +23,7 @@ function rawOptionsFromEnv(env = process.env) {
 
 // src/ipc.ts
 import { execFileSync } from "node:child_process";
-import { chmodSync as chmodSync2, existsSync, readFileSync, readdirSync as readdirSync2, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync as chmodSync2, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync as readdirSync2, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { platform, tmpdir, userInfo } from "node:os";
 import { join as join2 } from "node:path";
@@ -130,12 +130,17 @@ function ancestorPids(start = process.ppid, maxDepth = 12) {
   }
   return out;
 }
+function claudePidFromEnv(env = process.env) {
+  const pid = Number(env.CLAUDE_PID);
+  return Number.isInteger(pid) && pid > 1 ? pid : null;
+}
 function discoverServer(opts = {}) {
   const dirs = candidateSocketsDirs();
+  const claudePid = opts.claudePid ?? null;
   if (opts.sessionId && isSafeId(opts.sessionId)) {
     for (const dir of dirs) {
       const m = liveManifest(sessionManifestPath(opts.sessionId, dir));
-      if (m) return { manifest: m, via: "session" };
+      if (m && (claudePid === null || m.parent_pid === claudePid)) return { manifest: m, via: "session" };
     }
   }
   const tried = /* @__PURE__ */ new Set();
@@ -148,10 +153,11 @@ function discoverServer(opts = {}) {
     }
     return null;
   };
-  for (const pid of [process.ppid, Number(process.env.CLAUDE_PID)]) {
-    const hit = byPid(pid);
-    if (hit) return hit;
+  if (claudePid !== null) {
+    return byPid(claudePid);
   }
+  const direct = byPid(process.ppid);
+  if (direct || !opts.walkAncestors) return direct;
   for (const pid of ancestorPids()) {
     const hit = byPid(pid);
     if (hit) return hit;
@@ -288,7 +294,8 @@ function filePaths(toolInput) {
 }
 async function wake(input) {
   const sessionId = str(input.session_id);
-  const res = await callServer("wait_wake", { session_id: sessionId, timeout_ms: 3 * 60 * 60 * 1e3 }, { sessionId, timeoutMs: 3 * 60 * 60 * 1e3 + 5e3 });
+  const claudePid = claudePidFromEnv() ?? process.ppid;
+  const res = await callServer("wait_wake", { session_id: sessionId, claude_pid: claudePid, timeout_ms: 3 * 60 * 60 * 1e3 }, { sessionId, claudePid, timeoutMs: 3 * 60 * 60 * 1e3 + 5e3 });
   if (res?.text) {
     process.stderr.write(res.text + "\n");
     process.exitCode = 2;
@@ -299,7 +306,7 @@ function debug(event, input, output, ms) {
   if (!path) return;
   try {
     const { prompt: _prompt, tool_input, tool_response: _response, ...rest } = input;
-    appendFileSync(path, JSON.stringify({ at: (/* @__PURE__ */ new Date()).toISOString(), event, ms, input: { ...rest, file_paths: filePaths(tool_input) }, output }) + "\n");
+    appendFileSync(path, JSON.stringify({ at: (/* @__PURE__ */ new Date()).toISOString(), event, ms, pid: process.pid, ppid: process.ppid, claude_pid: process.env.CLAUDE_PID ?? null, input: { ...rest, file_paths: filePaths(tool_input) }, output }) + "\n");
   } catch {
   }
 }
@@ -309,8 +316,10 @@ async function main() {
   if (event === "Wake") return wake(input);
   const started = Date.now();
   const options = rawOptionsFromEnv();
+  const claudePid = claudePidFromEnv() ?? process.ppid;
   const payload = {
     event,
+    claude_pid: claudePid,
     session_id: str(input.session_id),
     cwd: str(input.cwd),
     permission_mode: str(input.permission_mode),
@@ -325,15 +334,16 @@ async function main() {
     const prompt = str(input.prompt);
     if (prompt) payload.prompt = prompt.slice(0, 2e3);
   }
-  if (event === "SessionStart" && payload.session_id && !discoverServer({ sessionId: payload.session_id })) {
+  if (event === "SessionStart" && payload.session_id && !discoverServer({ sessionId: payload.session_id, claudePid })) {
     const saved = readMembership(payload.session_id);
     if (saved && Date.now() - saved.updated_at_ms <= REJOIN_MAX_AGE_MS) {
       const deadline = Date.now() + SERVER_START_WAIT_MS;
-      while (Date.now() < deadline && !discoverServer({ sessionId: payload.session_id })) await new Promise((r) => setTimeout(r, 120));
+      while (Date.now() < deadline && !discoverServer({ sessionId: payload.session_id, claudePid })) await new Promise((r) => setTimeout(r, 120));
     }
   }
   const output = await callServer("hook", payload, {
     sessionId: payload.session_id,
+    claudePid,
     timeoutMs: TIMEOUT_MS[event] ?? 2e3
   });
   if (output && typeof output === "object") process.stdout.write(JSON.stringify(output) + "\n");
