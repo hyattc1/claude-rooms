@@ -49909,7 +49909,9 @@ var RoomSync = class {
   stateTimer = null;
   confirmTimer = null;
   pendingUpdates = [];
-  lastStateSentMs = 0;
+  /** Monotonic time of the last STATE we sent. Never, to begin with: the
+   *  monotonic clock starts near zero, so zero would look recent. */
+  lastStateSentMs = Number.NEGATIVE_INFINITY;
   lastSyncReplyMs = /* @__PURE__ */ new Map();
   replyTimers = /* @__PURE__ */ new Map();
   latestPeerSv = /* @__PURE__ */ new Map();
@@ -50173,7 +50175,7 @@ var RoomSync = class {
   scheduleSyncReply(to) {
     if (this.replyTimers.has(to)) return;
     const t = mono();
-    const since = t - (this.lastSyncReplyMs.get(to) ?? 0);
+    const since = t - (this.lastSyncReplyMs.get(to) ?? Number.NEGATIVE_INFINITY);
     const delay = Math.max(0, SYNC_REPLY_MIN_INTERVAL_MS - since) + Math.floor(Math.random() * 250);
     const timer = setTimeout(() => {
       this.replyTimers.delete(to);

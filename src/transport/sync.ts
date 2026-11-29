@@ -91,7 +91,9 @@ export class RoomSync {
   private stateTimer: NodeJS.Timeout | null = null;
   private confirmTimer: NodeJS.Timeout | null = null;
   private pendingUpdates: Uint8Array[] = [];
-  private lastStateSentMs = 0;
+  /** Monotonic time of the last STATE we sent. Never, to begin with: the
+   *  monotonic clock starts near zero, so zero would look recent. */
+  private lastStateSentMs = Number.NEGATIVE_INFINITY;
   private readonly lastSyncReplyMs = new Map<string, number>();
   private readonly replyTimers = new Map<string, NodeJS.Timeout>();
   private readonly latestPeerSv = new Map<string, Uint8Array>();
@@ -392,7 +394,7 @@ export class RoomSync {
   private scheduleSyncReply(to: string): void {
     if (this.replyTimers.has(to)) return;
     const t = mono();
-    const since = t - (this.lastSyncReplyMs.get(to) ?? 0);
+    const since = t - (this.lastSyncReplyMs.get(to) ?? Number.NEGATIVE_INFINITY);
     const delay = Math.max(0, SYNC_REPLY_MIN_INTERVAL_MS - since) + Math.floor(Math.random() * 250);
     const timer = setTimeout(() => {
       this.replyTimers.delete(to);
