@@ -40,6 +40,7 @@ const UPDATE_DEBOUNCE_MS = 30;
 const SYNC_REPLY_MIN_INTERVAL_MS = 1500;
 const STATE_MIN_INTERVAL_MS = 1500;
 const STATE_REQUEST_MIN_INTERVAL_MS = 300;
+const STALE_PEER_STATE_MS = 800;
 const CHUNK_PAYLOAD_BYTES = MAX_BLOB_BYTES - 400;
 const MAX_REASSEMBLY_BYTES = 8 * 1024 * 1024;
 const REASSEMBLY_TTL_MS = 30_000;
@@ -88,6 +89,8 @@ export class RoomSync {
   private readonly lastSyncReplyMs = new Map<string, number>();
   private readonly replyTimers = new Map<string, NodeJS.Timeout>();
   private readonly latestPeerSv = new Map<string, Uint8Array>();
+  /** When each state vector above was received, on the monotonic clock. */
+  private readonly latestPeerSvAt = new Map<string, number>();
   private readonly partials = new Map<string, Partial>();
   private chunkSeq = 0;
 
@@ -297,6 +300,7 @@ export class RoomSync {
     if (type === T_BYE) {
       this.room.presence.gone(from);
       this.latestPeerSv.delete(from);
+      this.latestPeerSvAt.delete(from);
       return;
     }
     this.room.presence.heard(from);
@@ -350,6 +354,7 @@ export class RoomSync {
       }
     }
     this.latestPeerSv.set(from, theirSv);
+    this.latestPeerSvAt.set(from, performance.now());
     // "Synced" means we hold everything this peer holds. Having sent them
     // something proves nothing about what we have received.
     if (!iAmBehind) this.markSynced();
@@ -373,6 +378,14 @@ export class RoomSync {
       if (this.stopped) return;
       const sv = this.latestPeerSv.get(to);
       if (!sv) return;
+      // If the reply was held back by the rate limit, what we know of the
+      // peer is old, and it has probably caught up from ordinary updates
+      // since. Announce our state instead of resending data it may have: a
+      // peer that is still behind answers at once and gets a fresh diff.
+      if (performance.now() - (this.latestPeerSvAt.get(to) ?? 0) > STALE_PEER_STATE_MS) {
+        this.sendState(false, STATE_REQUEST_MIN_INTERVAL_MS);
+        return;
+      }
       this.flushUpdates();
       const diff = Y.encodeStateAsUpdate(this.room.doc, sv);
       // An update that carries nothing is two zero bytes.

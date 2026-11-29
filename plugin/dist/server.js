@@ -49881,6 +49881,7 @@ var UPDATE_DEBOUNCE_MS = 30;
 var SYNC_REPLY_MIN_INTERVAL_MS = 1500;
 var STATE_MIN_INTERVAL_MS = 1500;
 var STATE_REQUEST_MIN_INTERVAL_MS = 300;
+var STALE_PEER_STATE_MS = 800;
 var CHUNK_PAYLOAD_BYTES = MAX_BLOB_BYTES - 400;
 var MAX_REASSEMBLY_BYTES = 8 * 1024 * 1024;
 var REASSEMBLY_TTL_MS = 3e4;
@@ -49902,6 +49903,8 @@ var RoomSync = class {
   lastSyncReplyMs = /* @__PURE__ */ new Map();
   replyTimers = /* @__PURE__ */ new Map();
   latestPeerSv = /* @__PURE__ */ new Map();
+  /** When each state vector above was received, on the monotonic clock. */
+  latestPeerSvAt = /* @__PURE__ */ new Map();
   partials = /* @__PURE__ */ new Map();
   chunkSeq = 0;
   framesSent = 0;
@@ -50083,6 +50086,7 @@ var RoomSync = class {
     if (type === T_BYE) {
       this.room.presence.gone(from2);
       this.latestPeerSv.delete(from2);
+      this.latestPeerSvAt.delete(from2);
       return;
     }
     this.room.presence.heard(from2);
@@ -50134,6 +50138,7 @@ var RoomSync = class {
       }
     }
     this.latestPeerSv.set(from2, theirSv);
+    this.latestPeerSvAt.set(from2, performance.now());
     if (!iAmBehind) this.markSynced();
     if (theyAreBehind) this.scheduleSyncReply(from2);
     if (iAmBehind) this.sendState(false, STATE_REQUEST_MIN_INTERVAL_MS);
@@ -50151,6 +50156,10 @@ var RoomSync = class {
       if (this.stopped) return;
       const sv = this.latestPeerSv.get(to);
       if (!sv) return;
+      if (performance.now() - (this.latestPeerSvAt.get(to) ?? 0) > STALE_PEER_STATE_MS) {
+        this.sendState(false, STATE_REQUEST_MIN_INTERVAL_MS);
+        return;
+      }
       this.flushUpdates();
       const diff = encodeStateAsUpdate(this.room.doc, sv);
       if (diff.length <= 2) return;
@@ -50664,6 +50673,7 @@ If this overlap is not intended, tell the user before going further.`);
     this.lastActivityMs = this.now();
     const files = await this.sharedFiles(p.file_paths, p.cwd ?? this.cwd);
     if (this.joined !== j) return null;
+    j.room.setStatus("working");
     const parts = [];
     if (files.length > 0) {
       j.room.recordEdit(p.tool_name ?? "edit", files.map((f) => ({ repo_id: f.repo.id, path: f.path })));

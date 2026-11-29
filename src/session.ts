@@ -606,6 +606,9 @@ export class Session {
     this.lastActivityMs = this.now();
     const files = await this.sharedFiles(p.file_paths, p.cwd ?? this.cwd);
     if (this.joined !== j) return null;
+    // An edit that just completed means the agent is past any permission
+    // prompt it was waiting on.
+    j.room.setStatus("working");
     const parts: string[] = [];
     if (files.length > 0) {
       j.room.recordEdit(p.tool_name ?? "edit", files.map((f) => ({ repo_id: f.repo.id, path: f.path })));
