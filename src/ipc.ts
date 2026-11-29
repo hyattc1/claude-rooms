@@ -11,17 +11,21 @@
 //   pid-<claude pid>.json       written at startup, keyed on the server's parent
 //   session-<session id>.json   written when a client first names its session
 //
-// A client finds its server by session id first, then by walking its own
-// process ancestry until it reaches a pid with a registry file. That second
-// path is what makes the very first hook of a session work, and it is why two
-// Claude Code windows in the same directory never cross wires. A caller with
-// no session id at all (someone running the CLI by hand) may use the only
-// live server if there is exactly one. Otherwise discovery fails and the
-// caller fails open.
+// A client finds its server through the Claude Code process it belongs to.
+// Claude Code names that process in CLAUDE_PID for everything it starts, and
+// a hook is always its direct child. The client asks for that process's
+// registry file and nothing else: if it is missing, the server is not up
+// yet, and no other server will do. That is what keeps two windows in one
+// directory apart, and what keeps a Claude Code started from inside another
+// (`claude -p` from the Bash tool) from reaching its parent's server. A
+// session registry file speeds up later lookups but is only believed when it
+// points at that same process. Someone running the CLI by hand, with no
+// CLAUDE_PID, may walk up the process tree instead, and failing that may use
+// the only live server if there is exactly one.
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Server as NetServer, type Socket } from "node:net";
 import { platform, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
@@ -51,23 +55,36 @@ function sessionManifestPath(sessionId: string, dir = socketsDir()): string {
   return join(dir, `session-${sessionId}.json`);
 }
 
+/** A directory under the shared temp dir that only this user can use.
+ *  Another user could have created the expected name first, so the
+ *  directory is checked, not assumed. */
+function privateTempDir(): string {
+  let uid = -1;
+  try {
+    uid = userInfo().uid;
+  } catch {
+    // no uid on this platform
+  }
+  const dir = join(tmpdir(), `rooms-${uid >= 0 ? uid : "user"}`);
+  try {
+    ensurePrivateDir(dir);
+    const st = lstatSync(dir);
+    const ours = st.isDirectory() && !st.isSymbolicLink() && (uid < 0 || st.uid === uid) && (IS_WINDOWS || (st.mode & 0o077) === 0);
+    if (ours) return dir;
+  } catch {
+    // fall through to a fresh directory
+  }
+  return mkdtempSync(join(tmpdir(), "rooms-"));
+}
+
 function chooseSocketPath(): string {
   if (IS_WINDOWS) {
     return `\\\\.\\pipe\\rooms-${process.pid}-${randomBytes(6).toString("hex")}`;
   }
   const ideal = join(socketsDir(), `s-${process.pid}.sock`);
   if (Buffer.byteLength(ideal) <= MAX_SOCKET_PATH) return ideal;
-  // The data dir is too deep for a socket path. Use a private per-user
-  // directory under the temp dir instead.
-  let uid = "user";
-  try {
-    uid = String(userInfo().uid);
-  } catch {
-    // keep the placeholder
-  }
-  const dir = join(tmpdir(), `rooms-${uid}`);
-  ensurePrivateDir(dir);
-  return join(dir, `s-${process.pid}.sock`);
+  // The data dir is too deep for a socket path.
+  return join(privateTempDir(), `s-${process.pid}.sock`);
 }
 
 export function isProcessAlive(pid: number): boolean {
@@ -369,8 +386,25 @@ export function ancestorPids(start = process.ppid, maxDepth = 12): number[] {
   return out;
 }
 
+/** The pid of the Claude Code process this process belongs to, when Claude
+ *  Code says so. It sets CLAUDE_PID for the processes it starts (hooks, the
+ *  Bash tool), and a Claude Code started from inside another one sets its
+ *  own. So this names the nearest Claude, which an ancestry walk cannot do:
+ *  walking finds the nearest one that has a server registered, and a session
+ *  whose server is still starting would land on its parent's. */
+export function claudePidFromEnv(env: NodeJS.ProcessEnv = process.env): number | null {
+  const pid = Number(env.CLAUDE_PID);
+  return Number.isInteger(pid) && pid > 1 ? pid : null;
+}
+
 export interface DiscoveryOpts {
   sessionId?: string | null;
+  /** The Claude Code process the caller belongs to, if known. When given,
+   *  only that process's server is acceptable. */
+  claudePid?: number | null;
+  /** Allow walking up the process tree. For the CLI run by hand, where
+   *  nothing names the Claude process. Never for hooks. */
+  walkAncestors?: boolean;
 }
 
 export interface Discovery {
@@ -380,13 +414,15 @@ export interface Discovery {
 
 export function discoverServer(opts: DiscoveryOpts = {}): Discovery | null {
   const dirs = candidateSocketsDirs();
+  const claudePid = opts.claudePid ?? null;
   if (opts.sessionId && isSafeId(opts.sessionId)) {
     for (const dir of dirs) {
       const m = liveManifest(sessionManifestPath(opts.sessionId, dir));
-      if (m) return { manifest: m, via: "session" };
+      // A session id is not proof on its own: it must be registered with the
+      // server of the caller's own Claude process, when that is known.
+      if (m && (claudePid === null || m.parent_pid === claudePid)) return { manifest: m, via: "session" };
     }
   }
-  // Cheap guesses first: our direct parent and the pid Claude Code advertises.
   const tried = new Set<number>();
   const byPid = (pid: number): Discovery | null => {
     if (!Number.isInteger(pid) || pid <= 1 || tried.has(pid)) return null;
@@ -397,17 +433,20 @@ export function discoverServer(opts: DiscoveryOpts = {}): Discovery | null {
     }
     return null;
   };
-  for (const pid of [process.ppid, Number(process.env.CLAUDE_PID)]) {
-    const hit = byPid(pid);
-    if (hit) return hit;
+  if (claudePid !== null) {
+    // We know exactly whose server we want. If it is not registered, it is
+    // not up yet, and any other server would be the wrong one.
+    return byPid(claudePid);
   }
+  const direct = byPid(process.ppid);
+  if (direct || !opts.walkAncestors) return direct;
   for (const pid of ancestorPids()) {
     const hit = byPid(pid);
     if (hit) return hit;
   }
   // Last resort, only for a person running the CLI by hand with no session
-  // to name. A hook always knows its session, and guessing there could hand
-  // one window's events to another window's server.
+  // to name. Guessing for anyone else could hand one window's events to
+  // another window's server.
   if (!opts.sessionId) {
     const live = listLiveServers();
     if (live.length === 1) return { manifest: live[0], via: "only-server" };

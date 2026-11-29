@@ -1,7 +1,7 @@
 {
   "name": "rooms",
   "displayName": "claude-rooms",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Multiplayer Claude Code. Each developer runs their own session; their agents share live state and stay out of each other's files.",
   "author": {
     "name": "Connor Hyatt",

@@ -25,7 +25,7 @@ import type { Room } from "../room.ts";
 import { open, seal } from "./seal.ts";
 import { MAX_BLOB_BYTES, type Bus, type BusStatus } from "./types.ts";
 
-const FRAME_VERSION = 1;
+const FRAME_VERSION = 2;
 const T_STATE = 1;
 const T_UPDATE = 2;
 const T_SYNC = 3;
@@ -42,8 +42,13 @@ const STATE_MIN_INTERVAL_MS = 1500;
 const STATE_REQUEST_MIN_INTERVAL_MS = 300;
 const STALE_PEER_STATE_MS = 800;
 const CONFIRM_AFTER_UPDATE_MS = 2000;
+const CHUNK_INTERVAL_MS = 60;
+const SEEN_NONCES_MAX = 4000;
+/** Bookkeeping per sender is bounded, whatever names show up. */
+const MAX_TRACKED_SENDERS = 64;
 const CHUNK_PAYLOAD_BYTES = MAX_BLOB_BYTES - 400;
-const MAX_REASSEMBLY_BYTES = 8 * 1024 * 1024;
+const MAX_REASSEMBLY_BYTES = 4 * 1024 * 1024;
+const MAX_PARTIALS = 8;
 const REASSEMBLY_TTL_MS = 30_000;
 const REMOTE = Symbol("remote");
 /** Rate limits and ages inside this file are measured on the monotonic
@@ -101,6 +106,13 @@ export class RoomSync {
   private readonly latestPeerSvAt = new Map<string, number>();
   private readonly partials = new Map<string, Partial>();
   private chunkSeq = 0;
+  /** When this run started, and how many frames it has sent. */
+  private readonly epoch = Date.now();
+  private seq = 0;
+  private readonly senders = new Map<string, { epoch: number; maxSeq: number; byeSeq: number }>();
+  private readonly seenNonces = new Set<string>();
+  private outbox: Uint8Array[] = [];
+  private outboxTimer: NodeJS.Timeout | null = null;
 
   private framesSent = 0;
   private framesReceived = 0;
@@ -185,6 +197,8 @@ export class RoomSync {
     if (this.updateTimer) clearTimeout(this.updateTimer);
     if (this.stateTimer) clearTimeout(this.stateTimer);
     if (this.confirmTimer) clearTimeout(this.confirmTimer);
+    if (this.outboxTimer) clearTimeout(this.outboxTimer);
+    this.outbox = [];
     for (const t of this.replyTimers.values()) clearTimeout(t);
     this.replyTimers.clear();
     for (const done of [...this.syncWaiters]) done();
@@ -206,11 +220,17 @@ export class RoomSync {
 
   // ---------- sending ----------
 
+  /** Every frame starts: version, type, sender, epoch, sequence number.
+   *  The epoch is when this run of the sender started and the sequence
+   *  number counts its frames. Both sit inside the seal, so a relay cannot
+   *  alter them. They let a receiver tell a replayed goodbye from a real one. */
   private frame(type: number, body?: (enc: encoding.Encoder) => void): Uint8Array {
     const enc = encoding.createEncoder();
     encoding.writeUint8(enc, FRAME_VERSION);
     encoding.writeUint8(enc, type);
     encoding.writeVarString(enc, this.room.peerId);
+    encoding.writeFloat64(enc, this.epoch);
+    encoding.writeVarUint(enc, (this.seq += 1));
     body?.(enc);
     return encoding.toUint8Array(enc);
   }
@@ -225,7 +245,7 @@ export class RoomSync {
     const id = `${this.room.peerId.slice(0, 8)}.${(this.chunkSeq += 1).toString(36)}.${this.now().toString(36)}`;
     for (let i = 0; i < total; i += 1) {
       const part = frame.subarray(i * CHUNK_PAYLOAD_BYTES, (i + 1) * CHUNK_PAYLOAD_BYTES);
-      this.publish(
+      this.outbox.push(
         this.frame(T_CHUNK, (enc) => {
           encoding.writeVarString(enc, id);
           encoding.writeVarUint(enc, i);
@@ -234,6 +254,22 @@ export class RoomSync {
         })
       );
     }
+    this.drainOutbox();
+  }
+
+  /** Chunks go out one at a time with a short gap. A relay sent a burst of
+   *  large events in one tick may throttle or drop them. */
+  private drainOutbox(): void {
+    if (this.outboxTimer || this.stopped) return;
+    const next = this.outbox.shift();
+    if (!next) return;
+    this.publish(next);
+    if (this.outbox.length === 0) return;
+    this.outboxTimer = setTimeout(() => {
+      this.outboxTimer = null;
+      this.drainOutbox();
+    }, CHUNK_INTERVAL_MS);
+    this.outboxTimer.unref?.();
   }
 
   private publish(frame: Uint8Array): void {
@@ -303,6 +339,19 @@ export class RoomSync {
       this.framesRejected += 1;
       return;
     }
+    // The same frame arrives once per relay. Recognize repeats by the nonce,
+    // and only now that the frame has authenticated: a relay must not be
+    // able to make us discard a genuine frame by sending junk first.
+    const nonce = Buffer.from(blob.buffer, blob.byteOffset, 12).toString("base64");
+    if (this.seenNonces.has(nonce)) return;
+    this.seenNonces.add(nonce);
+    if (this.seenNonces.size > SEEN_NONCES_MAX) {
+      let drop = SEEN_NONCES_MAX / 2;
+      for (const old of this.seenNonces) {
+        this.seenNonces.delete(old);
+        if ((drop -= 1) <= 0) break;
+      }
+    }
     try {
       this.handle(plain, 0);
     } catch {
@@ -316,21 +365,48 @@ export class RoomSync {
     if (decoding.readUint8(dec) !== FRAME_VERSION) return;
     const type = decoding.readUint8(dec);
     const from = decoding.readVarString(dec);
-    if (!from || from.length > 64 || from === this.room.peerId) return;
+    const epoch = decoding.readFloat64(dec);
+    const seq = decoding.readVarUint(dec);
+    if (!from || from.length > 64 || from === this.room.peerId || !Number.isFinite(epoch)) return;
 
     this.framesReceived += 1;
     this.lastReceivedMs = this.now();
+
+    // Where this frame sits in the sender's history. A frame from an earlier
+    // run of the sender, or from before its goodbye, is a late arrival or a
+    // replay: its document content is still safe to apply (updates are
+    // idempotent), but it says nothing about whether the sender is here now.
+    let seen = this.senders.get(from);
+    if (!seen || epoch > seen.epoch) {
+      seen = { epoch, maxSeq: 0, byeSeq: 0 };
+      this.senders.delete(from);
+      this.senders.set(from, seen);
+      if (this.senders.size > MAX_TRACKED_SENDERS) this.forgetOldestSender();
+    }
+    const current = epoch === seen.epoch;
+    const stale = !current || seq <= seen.byeSeq;
+    if (current && seq > seen.maxSeq) seen.maxSeq = seq;
+
     if (type === T_BYE) {
+      // Only the newest frame of the current run can be a real goodbye.
+      if (!current || seq < seen.maxSeq) return;
+      seen.byeSeq = seq;
       this.room.presence.gone(from);
       this.latestPeerSv.delete(from);
       this.latestPeerSvAt.delete(from);
       return;
     }
-    this.room.presence.heard(from);
+    if (!stale) {
+      const known = this.room.presence.isOnline(from);
+      this.room.presence.heard(from);
+      // Someone new can hear us. Say hello now, so they need not wait for
+      // our next heartbeat to learn we are here.
+      if (!known) this.sendState(false, STATE_REQUEST_MIN_INTERVAL_MS);
+    }
 
     switch (type) {
       case T_STATE: {
-        this.onPeerState(from, decoding.readVarUint8Array(dec));
+        if (!stale) this.onPeerState(from, decoding.readVarUint8Array(dec));
         return;
       }
       case T_UPDATE: {
@@ -339,7 +415,16 @@ export class RoomSync {
       }
       case T_SYNC: {
         const to = decoding.readVarString(dec);
-        if (to !== this.room.peerId) return;
+        if (to !== this.room.peerId) {
+          // Someone else has just sent this peer what it was missing. Our
+          // own answer to the same request would be a copy.
+          const pending = this.replyTimers.get(to);
+          if (pending) {
+            clearTimeout(pending);
+            this.replyTimers.delete(to);
+          }
+          return;
+        }
         Y.applyUpdate(this.room.doc, decoding.readVarUint8Array(dec), REMOTE);
         this.markSynced();
         return;
@@ -393,6 +478,14 @@ export class RoomSync {
    *  next STATE cancels the rest instead of everyone sending the same data. */
   private scheduleSyncReply(to: string): void {
     if (this.replyTimers.has(to)) return;
+    // Only someone with a record in the room gets the document sent to
+    // them. A newcomer publishes its record before it asks, so this costs a
+    // real peer nothing, and it stops a stream of made-up sender names from
+    // turning each one into a full copy of the document from every member.
+    // The exception is a peer that itself knows nobody yet: it has just
+    // joined, its document is tiny, and answering is how the others learn
+    // of it if its first announcement was lost.
+    if (!this.room.knowsActor(to) && this.room.actorCount() > 1) return;
     const t = mono();
     const since = t - (this.lastSyncReplyMs.get(to) ?? Number.NEGATIVE_INFINITY);
     const delay = Math.max(0, SYNC_REPLY_MIN_INTERVAL_MS - since) + Math.floor(Math.random() * 250);
@@ -425,6 +518,15 @@ export class RoomSync {
     this.replyTimers.set(to, timer);
   }
 
+  private forgetOldestSender(): void {
+    const oldest = this.senders.keys().next().value;
+    if (oldest === undefined) return;
+    this.senders.delete(oldest);
+    this.latestPeerSv.delete(oldest);
+    this.latestPeerSvAt.delete(oldest);
+    this.lastSyncReplyMs.delete(oldest);
+  }
+
   private markSynced(): void {
     if (this.syncedWithPeer) return;
     this.syncedWithPeer = true;
@@ -437,7 +539,7 @@ export class RoomSync {
     if (total < 2 || total > 1024 || index >= total) return null;
     let p = this.partials.get(id);
     if (!p) {
-      if (this.partials.size > 64) return null;
+      if (this.partials.size >= MAX_PARTIALS) return null;
       p = { parts: new Array<Uint8Array | undefined>(total), have: 0, bytes: 0, at: mono() };
       this.partials.set(id, p);
     }

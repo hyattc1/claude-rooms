@@ -10,7 +10,7 @@
 import { appendFileSync, readFileSync } from "node:fs";
 
 import { rawOptionsFromEnv } from "./config.ts";
-import { callServer, discoverServer } from "./ipc.ts";
+import { callServer, claudePidFromEnv, discoverServer } from "./ipc.ts";
 import { REJOIN_MAX_AGE_MS, readMembership } from "./membership.ts";
 import type { HookPayload } from "./session.ts";
 
@@ -59,7 +59,8 @@ async function wake(input: Record<string, unknown>): Promise<void> {
   // Runs as an asyncRewake hook: it may sit here for hours. Exit code 2 with
   // text on stderr is what wakes the agent.
   const sessionId = str(input.session_id);
-  const res = await callServer<{ text: string | null }>("wait_wake", { session_id: sessionId, timeout_ms: 3 * 60 * 60 * 1000 }, { sessionId, timeoutMs: 3 * 60 * 60 * 1000 + 5000 });
+  const claudePid = claudePidFromEnv() ?? process.ppid;
+  const res = await callServer<{ text: string | null }>("wait_wake", { session_id: sessionId, claude_pid: claudePid, timeout_ms: 3 * 60 * 60 * 1000 }, { sessionId, claudePid, timeoutMs: 3 * 60 * 60 * 1000 + 5000 });
   if (res?.text) {
     process.stderr.write(res.text + "\n");
     process.exitCode = 2;
@@ -74,7 +75,7 @@ function debug(event: string, input: Record<string, unknown>, output: unknown, m
   if (!path) return;
   try {
     const { prompt: _prompt, tool_input, tool_response: _response, ...rest } = input;
-    appendFileSync(path, JSON.stringify({ at: new Date().toISOString(), event, ms, input: { ...rest, file_paths: filePaths(tool_input) }, output }) + "\n");
+    appendFileSync(path, JSON.stringify({ at: new Date().toISOString(), event, ms, pid: process.pid, ppid: process.ppid, claude_pid: process.env.CLAUDE_PID ?? null, input: { ...rest, file_paths: filePaths(tool_input) }, output }) + "\n");
   } catch {
     // debugging must never break a hook
   }
@@ -87,8 +88,12 @@ async function main(): Promise<void> {
   const started = Date.now();
 
   const options = rawOptionsFromEnv();
+  // A hook is started directly by its Claude Code process, which also names
+  // itself in CLAUDE_PID. Either way we know exactly whose server to talk to.
+  const claudePid = claudePidFromEnv() ?? process.ppid;
   const payload: HookPayload = {
     event,
+    claude_pid: claudePid,
     session_id: str(input.session_id),
     cwd: str(input.cwd),
     permission_mode: str(input.permission_mode),
@@ -108,16 +113,17 @@ async function main(): Promise<void> {
   // Claude Code can fire SessionStart before it has finished starting the
   // plugin's MCP server. That only matters for a session that has a room to
   // walk back into, so only then is it worth waiting for the server.
-  if (event === "SessionStart" && payload.session_id && !discoverServer({ sessionId: payload.session_id })) {
+  if (event === "SessionStart" && payload.session_id && !discoverServer({ sessionId: payload.session_id, claudePid })) {
     const saved = readMembership(payload.session_id);
     if (saved && Date.now() - saved.updated_at_ms <= REJOIN_MAX_AGE_MS) {
       const deadline = Date.now() + SERVER_START_WAIT_MS;
-      while (Date.now() < deadline && !discoverServer({ sessionId: payload.session_id })) await new Promise((r) => setTimeout(r, 120));
+      while (Date.now() < deadline && !discoverServer({ sessionId: payload.session_id, claudePid })) await new Promise((r) => setTimeout(r, 120));
     }
   }
 
   const output = await callServer<Record<string, unknown> | null>("hook", payload, {
     sessionId: payload.session_id,
+    claudePid,
     timeoutMs: TIMEOUT_MS[event] ?? 2000,
   });
   if (output && typeof output === "object") process.stdout.write(JSON.stringify(output) + "\n");

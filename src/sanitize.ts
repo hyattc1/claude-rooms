@@ -10,11 +10,13 @@ export function cleanText(value: unknown, max: number): string {
   let s = value
     // Control characters, including newlines and escape sequences.
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
-    // Bidi overrides and invisible characters that can hide text.
-    .replace(/[​-‏‪-‮⁠-⁩﻿]/g, "")
+    // Bidi overrides and invisible characters that can hide text, and the
+    // Unicode tag block, which can carry text that no terminal displays.
+    .replace(/[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")
+    .replace(/[\u{e0000}-\u{e007f}]/gu, "")
     .replace(/\s+/g, " ")
     .trim();
-  if (s.length > max) s = s.slice(0, Math.max(0, max - 1)).trimEnd() + "…";
+  if (s.length > max) s = s.slice(0, Math.max(0, max - 1)).trimEnd() + "\u2026";
   return s;
 }
 
@@ -56,5 +58,5 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 /** Truncate from the left so the file name stays visible. */
 export function shortenPath(path: string, max = 70): string {
   if (path.length <= max) return path;
-  return "…" + path.slice(path.length - max + 1);
+  return "\u2026" + path.slice(path.length - max + 1);
 }

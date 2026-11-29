@@ -106,6 +106,7 @@ async function claude(name, { dataDir = tmpDir("rooms-e2e-data-"), options = {},
       return { ...res, json };
     },
     cli: (args, opts = {}) => run(CLI, [...args, "--session", sid], opts),
+    runRaw: (file, args, opts = {}) => run(file, args, opts),
     cliRaw: (args, opts = {}) => run(CLI, args, opts),
     async tool(toolName, args = {}) {
       const res = await mcp("tools/call", { name: toolName, arguments: args });
@@ -213,7 +214,7 @@ test("two developers on two machines: create, join, block, release, leave", asyn
   // Connor's agent has not been told about the room yet (it was joined by a
   // slash command), so its next prompt carries the full picture.
   const first = await connor.hook("UserPromptSubmit", { prompt: "what next?" });
-  assert.match(first.json.hookSpecificOutput.additionalContext, /## claude-rooms: you are in room/);
+  assert.match(first.json.hookSpecificOutput.additionalContext, /## claude-rooms: you are in a shared room as/);
   assert.match(first.json.hookSpecificOutput.additionalContext, /- ryan \(online/);
   assert.match(first.json.systemMessage, /Online: ryan\./);
   assert.equal((await connor.hook("UserPromptSubmit", { prompt: "and then?" })).stdout, "", "with nothing new, the next prompt adds nothing");
@@ -308,7 +309,7 @@ test("resume: the start hook waits for a server that is still starting, then rej
   const start = await after.hook("SessionStart", { source: "resume" });
   assert.ok(Date.now() - started >= 1200, "the hook waited for the server instead of giving up");
   assert.equal(start.code, 0);
-  assert.match(start.json.hookSpecificOutput.additionalContext, new RegExp(`you are in room ${code} as connor`));
+  assert.match(start.json.hookSpecificOutput.additionalContext, /you are in a shared room as connor/);
   assert.match(start.json.hookSpecificOutput.additionalContext, /src\/auth\.ts held by ryan/);
   const denied = await after.hook("PreToolUse", editInput(after, "src/auth.ts"));
   assert.equal(denied.json.hookSpecificOutput.permissionDecision, "deny");
@@ -321,6 +322,39 @@ test("resume: the start hook waits for a server that is still starting, then rej
   ryan.kill();
   after.kill();
   fresh.kill();
+});
+
+test("a Claude Code started from inside another cannot touch the outer session's room", async () => {
+  const outer = await claude("outer");
+  const mate = await claude("mate");
+  const code = codeFrom((await outer.cli(["create"])).stdout);
+  await mate.cli(["join", code]);
+  await outer.hook("PreToolUse", editInput(outer, "src/auth.ts"));
+  const sessionsBefore = readdirSync(join(outer.dataDir, "sessions")).sort();
+
+  // The nested session's hooks run as grandchildren of the outer Claude,
+  // and its own server is not up yet: the worst case for finding a server.
+  const NESTED = join(ROOT, "tests", "fixtures", "nested.mjs");
+  const nestedSid = "nested-session-id";
+  for (const setPid of ["yes", "no"]) {
+    const nested = (event, input = {}) =>
+      outer.runRaw(NESTED, [setPid, HOOK, event], { stdin: JSON.stringify({ session_id: nestedSid, cwd: outer.cwd, hook_event_name: event, ...input }) });
+    const start = await nested("SessionStart", { source: "startup" });
+    assert.equal(start.stdout, "", "the nested session is not handed the outer room's context");
+    assert.equal((await nested("UserPromptSubmit", { prompt: "hi" })).stdout, "");
+    assert.equal((await nested("PreToolUse", editInput(outer, "src/users.ts"))).stdout, "");
+    await nested("Stop");
+    const end = await nested("SessionEnd", { reason: "other" });
+    assert.equal(end.code, 0);
+  }
+
+  assert.match((await outer.cli(["status"])).stdout, new RegExp(`Room: ${code}`), "the outer session is still in its room");
+  assert.match(await mate.tool("read_room_state"), /outer \(online/);
+  assert.match(await mate.tool("read_room_state"), /src\/auth\.ts held by outer/, "and still holds its file");
+  assert.deepEqual(readdirSync(join(outer.dataDir, "sessions")).sort(), sessionsBefore, "no membership was written for the nested session");
+  assert.ok(!readdirSync(join(outer.dataDir, "sockets")).some((f) => f.includes(nestedSid)), "and the nested session id was not bound to the outer server");
+  outer.kill();
+  mate.kill();
 });
 
 test("hooks fail open and stay out of the way", async () => {
@@ -492,17 +526,21 @@ test("a launcher at a stable path runs the CLI for the status line", async () =>
   const launcher = join(connor.dataDir, "bin", process.platform === "win32" ? "rooms.cmd" : "rooms");
   await waitFor(() => existsSync(launcher), { what: "the launcher to be written" });
   const doctor = await connor.cli(["doctor"]);
-  assert.ok(doctor.stdout.includes(`"command": "${launcher} statusline"`), "doctor prints the exact status line setting");
+  assert.ok(doctor.stdout.includes(`"command": "'${launcher}' statusline"`), "doctor prints the exact status line setting, quoted for paths with spaces");
   await connor.cli(["create"]);
   const out = await new Promise((resolve) => {
-    const child = spawn(launcher, ["statusline"], { env: { ...process.env, CLAUDE_PLUGIN_DATA: "" }, stdio: ["pipe", "pipe", "inherit"] });
+    // Not the environment of whatever session is running this test.
+    const env = { ...process.env, CLAUDE_PLUGIN_DATA: "" };
+    delete env.CLAUDE_PID;
+    delete env.CLAUDE_CODE_SESSION_ID;
+    const child = spawn(launcher, ["statusline"], { env, stdio: ["pipe", "pipe", "inherit"] });
     let text = "";
     child.stdout.on("data", (c) => (text += c));
     child.on("exit", () => resolve(text));
     // Claude Code passes the session on stdin, and no plugin environment.
     child.stdin.end(JSON.stringify({ session_id: connor.sid }));
   });
-  assert.match(out, /^rooms: [a-z-]+ \(alone\)\n$/);
+  assert.match(out, /^rooms: nobody else here\n$/);
   connor.kill();
 });
 

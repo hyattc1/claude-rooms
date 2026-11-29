@@ -12,7 +12,9 @@
 // while the user or their agent is running a git command of their own.
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
+import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 export interface RepoInfo {
@@ -36,6 +38,10 @@ export interface GitSnapshot {
   dirty_truncated: boolean;
   /** Every uncommitted path, uncapped. Used locally, never shared. */
   all_dirty_files: string[];
+  /** Root of the working tree this was read from. Local only. */
+  root: string;
+  /** Fingerprint of this machine and working tree. See SharedGit.tree. */
+  tree: string;
   /** Most recent commit subjects, newest first. */
   recent_commits: string[];
 }
@@ -76,15 +82,16 @@ export function normalizeRemoteUrl(url: string): string {
   }
   s = s.replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/i, "");
   s = s.replace(/\/{2,}/g, "/").replace(/^\/+/, "");
-  const firstSlash = s.indexOf("/");
-  if (firstSlash === -1) return s.toLowerCase();
   // Hosts are case-insensitive. Paths are too on every major forge.
   return s.toLowerCase();
 }
 
+/** The native realpath also returns the on-disk spelling of each component,
+ *  so on a case-insensitive filesystem `src/Auth.ts` and `src/auth.ts` come
+ *  out as the same path. */
 function realpathOrSelf(p: string): string {
   try {
-    return realpathSync(p);
+    return realpathSync.native(p);
   } catch {
     return p;
   }
@@ -239,6 +246,8 @@ export class RepoResolver {
       dirty_files: parsed.files.slice(0, DIRTY_FILES_CAP),
       dirty_truncated: parsed.files.length > DIRTY_FILES_CAP,
       all_dirty_files: parsed.files,
+      root: repo.root,
+      tree: createHash("sha256").update(`${hostname()}\0${repo.root}`).digest("hex").slice(0, 16),
       recent_commits,
     };
   }

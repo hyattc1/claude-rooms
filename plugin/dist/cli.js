@@ -3943,7 +3943,7 @@ import { readFileSync as readFileSync2 } from "node:fs";
 
 // src/ipc.ts
 import { execFileSync } from "node:child_process";
-import { chmodSync as chmodSync2, existsSync, readFileSync, readdirSync as readdirSync2, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync as chmodSync2, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync as readdirSync2, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { platform, tmpdir, userInfo } from "node:os";
 import { join as join2 } from "node:path";
@@ -4047,12 +4047,17 @@ function ancestorPids(start = process.ppid, maxDepth = 12) {
   }
   return out2;
 }
+function claudePidFromEnv(env = process.env) {
+  const pid = Number(env.CLAUDE_PID);
+  return Number.isInteger(pid) && pid > 1 ? pid : null;
+}
 function discoverServer(opts = {}) {
   const dirs = candidateSocketsDirs();
+  const claudePid = opts.claudePid ?? null;
   if (opts.sessionId && isSafeId(opts.sessionId)) {
     for (const dir of dirs) {
       const m = liveManifest(sessionManifestPath(opts.sessionId, dir));
-      if (m) return { manifest: m, via: "session" };
+      if (m && (claudePid === null || m.parent_pid === claudePid)) return { manifest: m, via: "session" };
     }
   }
   const tried = /* @__PURE__ */ new Set();
@@ -4065,10 +4070,11 @@ function discoverServer(opts = {}) {
     }
     return null;
   };
-  for (const pid of [process.ppid, Number(process.env.CLAUDE_PID)]) {
-    const hit = byPid(pid);
-    if (hit) return hit;
+  if (claudePid !== null) {
+    return byPid(claudePid);
   }
+  const direct = byPid(process.ppid);
+  if (direct || !opts.walkAncestors) return direct;
   for (const pid of ancestorPids()) {
     const hit = byPid(pid);
     if (hit) return hit;
@@ -4144,7 +4150,7 @@ async function callServer(method, params, opts = {}) {
 }
 
 // src/version.ts
-var VERSION = true ? "2.0.0" : "0.0.0-dev";
+var VERSION = true ? "2.0.1" : "0.0.0-dev";
 
 // src/cli.ts
 var ROOM_COMMANDS = /* @__PURE__ */ new Set(["create", "join", "leave", "status", "take", "say", "doctor", "statusline"]);
@@ -4161,6 +4167,8 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--skill") {
       flags.set("skill", "1");
+    } else if (a === "--stdin-args") {
+      flags.set("stdin-args", "1");
     } else if (a === "--session" || a === "--port" || a === "--host" || a === "--data") {
       flags.set(a.slice(2), argv[i + 1] ?? "");
       i += 1;
@@ -4225,6 +4233,15 @@ async function runRelay(flags) {
 async function main() {
   const { command, args, flags } = parseArgs(process.argv.slice(2));
   fromSkill = flags.has("skill");
+  if (flags.has("stdin-args")) {
+    let typed = "";
+    try {
+      typed = readFileSync2(0, "utf8");
+    } catch {
+    }
+    const line = typed.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+    if (line) args.push(line.slice(0, 2e3));
+  }
   const data = flags.get("data");
   if (data && !data.includes("${")) process.env.CLAUDE_PLUGIN_DATA = data;
   if (!command || command === "help" || command === "--help" || command === "-h") out(usage());
@@ -4236,6 +4253,8 @@ ${usage()}`, 2);
   let sessionId = flags.get("session") || process.env.CLAUDE_CODE_SESSION_ID || void 0;
   if (sessionId && sessionId.includes("${")) sessionId = void 0;
   let cwd = process.cwd();
+  const claudePid = claudePidFromEnv();
+  const find = { claudePid, walkAncestors: true };
   if (command === "statusline") {
     try {
       const info = JSON.parse(readFileSync2(0, "utf8"));
@@ -4243,23 +4262,26 @@ ${usage()}`, 2);
       cwd = info.workspace?.current_dir ?? info.cwd ?? cwd;
     } catch {
     }
-    const res2 = await callServer("cli", { command, session_id: sessionId, cwd }, { sessionId, timeoutMs: 800 });
+    const res2 = await callServer("cli", { command, session_id: sessionId, cwd, claude_pid: claudePid ?? void 0 }, { sessionId, ...find, timeoutMs: 800 });
     out(res2?.text ?? "");
   }
   const timeoutMs = command === "doctor" ? 15e3 : command === "create" || command === "join" ? 12e3 : 5e3;
   let res;
   try {
-    res = await callServer("cli", { command, args, session_id: sessionId, cwd }, { sessionId, timeoutMs, throwOnError: true });
+    res = await callServer("cli", { command, args, session_id: sessionId, cwd, claude_pid: claudePid ?? void 0 }, { sessionId, ...find, timeoutMs, throwOnError: true });
   } catch (e) {
     out(`claude-rooms: ${e instanceof IpcError ? e.message : String(e)}`, 1);
   }
   if (!res) out(unreachable(sessionId), 1);
   let textOut = res.text;
   if (command === "doctor") {
-    const found = discoverServer({ sessionId });
-    if (found) textOut += `
+    const found = discoverServer({ sessionId, ...find });
+    if (found) {
+      const how = found.via === "session" ? "session id" : found.via === "ancestor" ? claudePid ? "its Claude Code process id" : "process ancestry" : "being the only one running";
+      textOut += `
 
-Reached the server (pid ${found.manifest.server_pid}) by ${found.via === "session" ? "session id" : found.via === "ancestor" ? "process ancestry" : "being the only one running"}.`;
+Reached the server (pid ${found.manifest.server_pid}) by ${how}.`;
+    }
   }
   out(textOut, res.code);
 }
