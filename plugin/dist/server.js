@@ -44717,6 +44717,8 @@ var LIMITS = {
 var CLOCK_SKEW_ALLOWANCE_MS = 2 * 60 * 1e3;
 var OFFLINE_LOCK_GRACE_MS = 3 * 60 * 1e3;
 var OFFLINE_VISIBLE_MS = 8 * 60 * 60 * 1e3;
+var REASSERT_WINDOW_MS = 3e4;
+var REASSERT_MAX_PER_WINDOW = 4;
 var DEFAULT_TERRITORY_TTL_MS = 2 * 60 * 60 * 1e3;
 var TERRITORY_CLAIM_RATE_LIMIT_MS = 15 * 1e3;
 var NOTE_RATE_LIMIT_MS = 10 * 1e3;
@@ -44859,6 +44861,7 @@ var Room = class {
    *  disagrees (a concurrent write from an earlier session of mine, or a
    *  peer overwriting my entry), the document is corrected from it. */
   selfRecord;
+  reasserts = [];
   lastTerritoryClaimMs = 0;
   lastNoteMs = 0;
   destroyed = false;
@@ -44900,11 +44903,15 @@ var Room = class {
    *  current state back on top. */
   reassertSelf() {
     if (this.destroyed) return;
+    const t = performance.now();
+    this.reasserts = this.reasserts.filter((at) => t - at < REASSERT_WINDOW_MS);
+    if (this.reasserts.length >= REASSERT_MAX_PER_WINDOW) return;
     const stored = readActor(this.peerId, this.actors.get(this.peerId));
     if (stored && stored.joined_at_ms > 0 && stored.joined_at_ms < this.selfRecord.joined_at_ms) {
       this.selfRecord = { ...this.selfRecord, joined_at_ms: stored.joined_at_ms };
     }
     if (stored && JSON.stringify(stored) === JSON.stringify(this.selfRecord)) return;
+    this.reasserts.push(t);
     this.doc.transact(() => this.actors.set(this.peerId, this.selfRecord));
   }
   setSessionId(sessionId) {
@@ -49881,10 +49888,13 @@ var UPDATE_DEBOUNCE_MS = 30;
 var SYNC_REPLY_MIN_INTERVAL_MS = 1500;
 var STATE_MIN_INTERVAL_MS = 1500;
 var STATE_REQUEST_MIN_INTERVAL_MS = 300;
+var STALE_PEER_STATE_MS = 800;
+var CONFIRM_AFTER_UPDATE_MS = 2e3;
 var CHUNK_PAYLOAD_BYTES = MAX_BLOB_BYTES - 400;
 var MAX_REASSEMBLY_BYTES = 8 * 1024 * 1024;
 var REASSEMBLY_TTL_MS = 3e4;
 var REMOTE = /* @__PURE__ */ Symbol("remote");
+var mono = () => performance.now();
 var RoomSync = class {
   room;
   bus;
@@ -49897,11 +49907,16 @@ var RoomSync = class {
   heartbeat = null;
   updateTimer = null;
   stateTimer = null;
+  confirmTimer = null;
   pendingUpdates = [];
-  lastStateSentMs = 0;
+  /** Monotonic time of the last STATE we sent. Never, to begin with: the
+   *  monotonic clock starts near zero, so zero would look recent. */
+  lastStateSentMs = Number.NEGATIVE_INFINITY;
   lastSyncReplyMs = /* @__PURE__ */ new Map();
   replyTimers = /* @__PURE__ */ new Map();
   latestPeerSv = /* @__PURE__ */ new Map();
+  /** When each state vector above was received, on the monotonic clock. */
+  latestPeerSvAt = /* @__PURE__ */ new Map();
   partials = /* @__PURE__ */ new Map();
   chunkSeq = 0;
   framesSent = 0;
@@ -49975,6 +49990,7 @@ var RoomSync = class {
     if (this.heartbeat) clearInterval(this.heartbeat);
     if (this.updateTimer) clearTimeout(this.updateTimer);
     if (this.stateTimer) clearTimeout(this.stateTimer);
+    if (this.confirmTimer) clearTimeout(this.confirmTimer);
     for (const t of this.replyTimers.values()) clearTimeout(t);
     this.replyTimers.clear();
     for (const done of [...this.syncWaiters]) done();
@@ -50036,12 +50052,25 @@ var RoomSync = class {
     const merged = this.pendingUpdates.length === 1 ? this.pendingUpdates[0] : mergeUpdates(this.pendingUpdates);
     this.pendingUpdates = [];
     this.send(this.frame(T_UPDATE, (enc) => writeVarUint8Array(enc, merged)));
+    this.scheduleConfirmation();
+  }
+  /** An update can be lost on the way. Waiting for the next heartbeat to
+   *  notice would leave a file hold unknown to a teammate for up to twenty
+   *  seconds, so shortly after a burst of changes we announce our state once
+   *  more. A peer that got everything ignores it. One that did not asks. */
+  scheduleConfirmation() {
+    if (this.confirmTimer || this.stopped) return;
+    this.confirmTimer = setTimeout(() => {
+      this.confirmTimer = null;
+      this.sendState(false);
+    }, CONFIRM_AFTER_UPDATE_MS);
+    this.confirmTimer.unref?.();
   }
   /** Announce our state vector. `force` bypasses the rate limit, for the
    *  heartbeat and for a fresh connection. */
   sendState(force = false, minIntervalMs = STATE_MIN_INTERVAL_MS) {
     if (this.stopped) return;
-    const t = this.now();
+    const t = mono();
     const wait = minIntervalMs - (t - this.lastStateSentMs);
     if (!force && wait > 0) {
       if (!this.stateTimer) {
@@ -50083,6 +50112,7 @@ var RoomSync = class {
     if (type === T_BYE) {
       this.room.presence.gone(from2);
       this.latestPeerSv.delete(from2);
+      this.latestPeerSvAt.delete(from2);
       return;
     }
     this.room.presence.heard(from2);
@@ -50134,6 +50164,7 @@ var RoomSync = class {
       }
     }
     this.latestPeerSv.set(from2, theirSv);
+    this.latestPeerSvAt.set(from2, performance.now());
     if (!iAmBehind) this.markSynced();
     if (theyAreBehind) this.scheduleSyncReply(from2);
     if (iAmBehind) this.sendState(false, STATE_REQUEST_MIN_INTERVAL_MS);
@@ -50143,18 +50174,22 @@ var RoomSync = class {
    *  next STATE cancels the rest instead of everyone sending the same data. */
   scheduleSyncReply(to) {
     if (this.replyTimers.has(to)) return;
-    const t = this.now();
-    const since = t - (this.lastSyncReplyMs.get(to) ?? 0);
+    const t = mono();
+    const since = t - (this.lastSyncReplyMs.get(to) ?? Number.NEGATIVE_INFINITY);
     const delay = Math.max(0, SYNC_REPLY_MIN_INTERVAL_MS - since) + Math.floor(Math.random() * 250);
     const timer = setTimeout(() => {
       this.replyTimers.delete(to);
       if (this.stopped) return;
       const sv = this.latestPeerSv.get(to);
       if (!sv) return;
+      if (performance.now() - (this.latestPeerSvAt.get(to) ?? 0) > STALE_PEER_STATE_MS) {
+        this.sendState(false, STATE_REQUEST_MIN_INTERVAL_MS);
+        return;
+      }
       this.flushUpdates();
       const diff = encodeStateAsUpdate(this.room.doc, sv);
       if (diff.length <= 2) return;
-      this.lastSyncReplyMs.set(to, this.now());
+      this.lastSyncReplyMs.set(to, mono());
       this.send(
         this.frame(T_SYNC, (enc) => {
           writeVarString(enc, to);
@@ -50176,7 +50211,7 @@ var RoomSync = class {
     let p = this.partials.get(id2);
     if (!p) {
       if (this.partials.size > 64) return null;
-      p = { parts: new Array(total), have: 0, bytes: 0, at: this.now() };
+      p = { parts: new Array(total), have: 0, bytes: 0, at: mono() };
       this.partials.set(id2, p);
     }
     if (p.parts.length !== total || p.parts[index]) return null;
@@ -50198,7 +50233,7 @@ var RoomSync = class {
     return whole;
   }
   expirePartials() {
-    const t = this.now();
+    const t = mono();
     for (const [id2, p] of this.partials) {
       if (t - p.at > REASSEMBLY_TTL_MS) this.partials.delete(id2);
     }
@@ -50244,6 +50279,8 @@ var Session = class {
   wakeTimes = [];
   unsubscribeRoom = null;
   restoreTried = /* @__PURE__ */ new Set();
+  /** Working tree root of every repository this session has edited, by id. */
+  repoRoots = /* @__PURE__ */ new Map();
   constructor(opts) {
     this.version = opts.version;
     this.now = opts.now ?? Date.now;
@@ -50405,11 +50442,21 @@ var Session = class {
     const j = this.joined;
     if (!j) return;
     const before = j.room.view().me.git;
-    let snap = await this.resolver.snapshot(this.cwd, { commits: opts.commits });
+    const dir = await this.resolver.repoFor(this.cwd) ? this.cwd : [...this.repoRoots.values()].pop() ?? this.cwd;
+    let snap = await this.resolver.snapshot(dir, { commits: opts.commits });
     if (this.joined !== j) return;
     if (snap && !opts.commits && before && snap.head !== before.head) {
-      snap = await this.resolver.snapshot(this.cwd, { commits: true }) ?? snap;
+      snap = await this.resolver.snapshot(dir, { commits: true }) ?? snap;
       if (this.joined !== j) return;
+    }
+    if (opts.turnEnded) {
+      for (const [repoId, root] of this.repoRoots) {
+        if (repoId === snap?.repo_id) continue;
+        if (!j.room.myLockKeys().some((k) => k.startsWith(`${repoId}#`))) continue;
+        const other = await this.resolver.snapshot(root);
+        if (this.joined !== j) return;
+        if (other) j.room.releaseCleanLocks(other.repo_id, other.all_dirty_files, { includePending: true });
+      }
     }
     if (!snap) {
       j.room.setGit(null);
@@ -50441,6 +50488,7 @@ var Session = class {
       try {
         const f = await this.resolver.shared(p, cwd);
         if (f && !out.some((o) => o.key === f.key)) out.push(f);
+        if (f) this.repoRoots.set(f.repo.id, f.repo.root);
       } catch {
       }
     }
@@ -50664,6 +50712,7 @@ If this overlap is not intended, tell the user before going further.`);
     this.lastActivityMs = this.now();
     const files = await this.sharedFiles(p.file_paths, p.cwd ?? this.cwd);
     if (this.joined !== j) return null;
+    j.room.setStatus("working");
     const parts = [];
     if (files.length > 0) {
       j.room.recordEdit(p.tool_name ?? "edit", files.map((f) => ({ repo_id: f.repo.id, path: f.path })));

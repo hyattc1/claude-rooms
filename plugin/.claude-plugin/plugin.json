@@ -65,7 +65,7 @@
     "wake_when_idle": {
       "type": "boolean",
       "title": "Wake your agent for urgent room events",
-      "description": "When your agent is idle and a teammate sends a note or a conflict appears, wake it so it can tell you. Off by default. Limited to a few wakes per hour.",
+      "description": "When your agent is idle and a teammate sends a note or a conflict appears, wake it so it can tell you. Each wake is a short model turn, limited to four per hour. Off by default.",
       "default": false
     },
     "room_code_length": {

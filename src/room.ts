@@ -59,6 +59,8 @@ const CLOCK_SKEW_ALLOWANCE_MS = 2 * 60 * 1000;
 const OFFLINE_LOCK_GRACE_MS = 3 * 60 * 1000;
 /** Offline teammates stay visible this long so "who was here" is answerable. */
 const OFFLINE_VISIBLE_MS = 8 * 60 * 60 * 1000;
+const REASSERT_WINDOW_MS = 30_000;
+const REASSERT_MAX_PER_WINDOW = 4;
 export const DEFAULT_TERRITORY_TTL_MS = 2 * 60 * 60 * 1000;
 export const TERRITORY_CLAIM_RATE_LIMIT_MS = 15 * 1000;
 export const NOTE_RATE_LIMIT_MS = 10 * 1000;
@@ -366,6 +368,7 @@ export class Room {
    *  disagrees (a concurrent write from an earlier session of mine, or a
    *  peer overwriting my entry), the document is corrected from it. */
   private selfRecord: ActorRecord;
+  private reasserts: number[] = [];
   private lastTerritoryClaimMs = 0;
   private lastNoteMs = 0;
   private destroyed = false;
@@ -412,11 +415,17 @@ export class Room {
    *  current state back on top. */
   private reassertSelf(): void {
     if (this.destroyed) return;
+    // Two live processes with one identity (the same session resumed in two
+    // terminals) would correct each other forever. Cap how often we do it.
+    const t = performance.now();
+    this.reasserts = this.reasserts.filter((at) => t - at < REASSERT_WINDOW_MS);
+    if (this.reasserts.length >= REASSERT_MAX_PER_WINDOW) return;
     const stored = readActor(this.peerId, this.actors.get(this.peerId));
     if (stored && stored.joined_at_ms > 0 && stored.joined_at_ms < this.selfRecord.joined_at_ms) {
       this.selfRecord = { ...this.selfRecord, joined_at_ms: stored.joined_at_ms };
     }
     if (stored && JSON.stringify(stored) === JSON.stringify(this.selfRecord)) return;
+    this.reasserts.push(t);
     this.doc.transact(() => this.actors.set(this.peerId, this.selfRecord));
   }
 

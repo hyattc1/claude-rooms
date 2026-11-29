@@ -26,7 +26,7 @@ A rewrite. Version 1 had stopped working in three independent ways: every public
 - Lost-race detection: if two agents take the same file at once, the loser is told after its edit.
 - `NotebookEdit` is covered. (`MultiEdit`, which version 1 hooked, no longer exists.)
 - Two people with the same name get distinct labels.
-- `wake_when_idle` (experimental): wake an idle agent for urgent room events.
+- `wake_when_idle`: wake an idle agent for urgent room events, so it can tell you.
 - A status line command, a bundled relay for self-hosting, and `ROOMS_DEBUG_LOG` for diagnosing hooks.
 - More secret patterns: Stripe, GitLab, Google, npm, Hugging Face, SendGrid, bearer tokens, `NAME=value` assignments, and credentials in URLs of any scheme.
 

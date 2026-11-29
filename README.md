@@ -88,7 +88,7 @@ The `lock_mode` setting chooses what happens when your agent wants a file a team
 | Mode | Behavior |
 |---|---|
 | `enforce` (default) | The edit is blocked and the agent is told who has the file. |
-| `ask` | You get a permission prompt naming the teammate, and decide. |
+| `ask` | You get a permission prompt naming the teammate, and decide. In a headless run (`claude -p`), where nobody can answer, the edit does not go through. |
 | `warn` | The edit goes through with a warning to the agent. |
 | `off` | No file coordination. Presence and awareness only. |
 
@@ -150,7 +150,7 @@ Set these with `/plugin` (select the plugin, then configure), or in `/config`.
 | `lock_mode` | `enforce` | `enforce`, `ask`, `warn` or `off`. See above. |
 | `lock_ttl_minutes` | `30` | How long an untouched, uncommitted file stays held. |
 | `share_prompts` | off | Share the first 160 characters of each prompt. |
-| `wake_when_idle` | off | Wake your idle agent when a teammate sends a note or a conflict appears, so it can tell you. At most four times an hour. Experimental. |
+| `wake_when_idle` | off | Wake your idle agent when a teammate sends a note or a conflict appears, so it can tell you. At most four times an hour. Each wake is a short model turn. |
 | `room_code_length` | `4` | Words in a new room code, 3 to 8. |
 | `relays` | built-in list | Comma separated `wss://` relay URLs to use instead. |
 

@@ -279,6 +279,30 @@ test("identity: rejoining with the same peer id continues the same record", asyn
   await w.close();
 });
 
+test("identity: a peer repairs its own record, but will not fight over it forever", async () => {
+  const w = world();
+  const [a, b] = await linked(w, "connor", "ryan");
+  a.room.setFocus("the real focus");
+  await w.settle();
+  // A teammate's client overwrites connor's record.
+  const forge = () => b.room.doc.transact(() => b.room.doc.getMap("actors").set("connor-id", { name: "connor", focus: "forged" }));
+  forge();
+  await w.settle();
+  assert.equal(b.room.view().teammates[0].focus, "the real focus", "the owner put its record back");
+  // Someone doing it in a loop gets a bounded number of corrections, not a storm.
+  let writes = 0;
+  a.room.doc.on("update", (_u, origin) => {
+    if (origin === null) writes += 1;
+  });
+  for (let i = 0; i < 30; i += 1) {
+    forge();
+    await sleep(8);
+  }
+  await w.settle();
+  assert.ok(writes <= 4, `connor rewrote its record ${writes} times`);
+  await w.close();
+});
+
 test("state: secrets are redacted before they are shared, and counted", async () => {
   const w = world();
   const [a, b] = await linked(w, "connor", "ryan");
@@ -478,6 +502,23 @@ test("sync: peers converge even when most messages are dropped", async () => {
   const v = a.room.view();
   assert.equal(v.teammates.find((m) => m.name === "dana").focus, "c step 24");
   assert.equal(v.locks.length, 12, "released locks stay released everywhere, the rest are held");
+  await w.close();
+});
+
+test("sync: a single lost update is repaired within seconds, not at the next heartbeat", async () => {
+  // Heartbeats are a minute apart here, so only the follow-up announcement
+  // can explain a quick recovery.
+  const w = world({ heartbeatMs: 60_000 });
+  const [a, b] = await linked(w, "connor", "ryan");
+  w.hub.lossRate = 1;
+  assert.equal(a.room.tryAcquire([K("lost.ts")]).ok, true);
+  await sleep(120);
+  w.hub.lossRate = 0;
+  assert.equal(b.room.view().locks.length, 0, "the update really was lost");
+  const started = Date.now();
+  await waitFor(() => b.room.view().locks.some((l) => l.path === "lost.ts"), { timeoutMs: 6000, what: "the lost hold to be repaired" });
+  assert.ok(Date.now() - started < 5000, `repair took ${Date.now() - started}ms`);
+  assert.equal(b.room.tryAcquire([K("lost.ts")]).ok, false);
   await w.close();
 });
 
