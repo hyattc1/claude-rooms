@@ -49,6 +49,7 @@ export const DEFAULT_RELAYS: readonly string[] = Object.freeze([
 
 /** How many relays to hold open at once. */
 export const TARGET_RELAYS = 4;
+const CONNECT_TIMEOUT_MS = 10_000;
 const BACKOFF_MIN_MS = 1000;
 const BACKOFF_MAX_MS = 60_000;
 /** After this many failures in a row, bring the next candidate into play. */
@@ -130,8 +131,17 @@ class RelayConn {
       return;
     }
     this.ws = ws;
+    // A relay that neither answers nor refuses would otherwise hold a slot
+    // forever.
+    const connectTimer = setTimeout(() => {
+      if (this.ws !== ws || this.state === "open") return;
+      this.lastError = "connection timed out";
+      this.abandon(ws);
+    }, CONNECT_TIMEOUT_MS);
+    connectTimer.unref?.();
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      clearTimeout(connectTimer);
       this.state = "open";
       this.connectedSinceMs = Date.now();
       this.publishesSinceInbound = 0;
@@ -152,12 +162,32 @@ class RelayConn {
       if (this.ws !== ws) return;
       const msg = (ev as { message?: unknown } | null)?.message;
       this.lastError = typeof msg === "string" && msg ? msg : "connection error";
+      // A failed connection attempt is reported differently across Node
+      // versions: Node 22 fires only `error`, later versions follow it with
+      // `close`. Treat an error before the socket opened as the failure.
+      if (this.state !== "open") {
+        clearTimeout(connectTimer);
+        this.abandon(ws);
+      }
     };
     ws.onclose = () => {
+      clearTimeout(connectTimer);
       if (this.ws !== ws) return;
       this.ws = null;
       this.onDown();
     };
+  }
+
+  /** Give up on a socket that never opened, and schedule a retry. */
+  private abandon(ws: WebSocketLike): void {
+    if (this.ws !== ws) return;
+    this.ws = null;
+    try {
+      ws.close();
+    } catch {
+      // never opened
+    }
+    this.onDown();
   }
 
   private onDown(): void {

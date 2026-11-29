@@ -12,6 +12,10 @@ import { MemoryHub } from "../src/transport/memory.ts";
 import { git, makeRepo, sleep, tmpDir, waitFor, write } from "./helpers.mjs";
 
 process.env.CLAUDE_PLUGIN_DATA = tmpDir("rooms-data-");
+// The in-memory bus and the session's own timers hold nothing open, so a
+// test that is only waiting on them would let the event loop drain. In the
+// real server, stdio and the socket keep the process alive.
+setInterval(() => {}, 1000);
 const DATA = process.env.CLAUDE_PLUGIN_DATA;
 const REMOTE = "git@github.com:acme/app.git";
 const FILES = { "src/auth.ts": "auth\n", "src/users.ts": "users\n", "docs/guide.md": "guide\n", ".gitignore": "dist/\n" };

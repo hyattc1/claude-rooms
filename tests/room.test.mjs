@@ -12,6 +12,9 @@ import { MemoryHub } from "../src/transport/memory.ts";
 import { RoomSync } from "../src/transport/sync.ts";
 import { sleep, waitFor } from "./helpers.mjs";
 
+// Keep the event loop alive while a test waits only on unreferenced timers.
+setInterval(() => {}, 1000);
+
 const REPO = "github.com/acme/app";
 const K = (path) => fileKey(REPO, path);
 
@@ -302,7 +305,8 @@ test("state: writes that change nothing produce no traffic", async () => {
   a.room.setFocus("x");
   a.room.setStatus("working");
   await w.settle();
-  const before = a.bus.published;
+  let writes = 0;
+  a.room.doc.on("update", () => (writes += 1));
   for (let i = 0; i < 20; i += 1) {
     a.room.setGit({ ...git, recent_commits: [] });
     a.room.setFocus("x");
@@ -311,7 +315,7 @@ test("state: writes that change nothing produce no traffic", async () => {
     a.room.setLastPrompt(null);
   }
   await w.settle();
-  assert.equal(a.bus.published, before, "identical refreshes must not be broadcast");
+  assert.equal(writes, 0, "identical refreshes must not touch the document, so there is nothing to broadcast");
   assert.deepEqual(a.room.view().me.git.recent_commits, ["one"], "a refresh without commits keeps the known ones for the same head");
   await w.close();
 });

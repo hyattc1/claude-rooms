@@ -49523,6 +49523,7 @@ var DEFAULT_RELAYS = Object.freeze([
   "wss://relay.dwadziesciajeden.pl"
 ]);
 var TARGET_RELAYS = 4;
+var CONNECT_TIMEOUT_MS = 1e4;
 var BACKOFF_MIN_MS = 1e3;
 var BACKOFF_MAX_MS = 6e4;
 var FAILURES_BEFORE_SPARE = 2;
@@ -49568,8 +49569,15 @@ var RelayConn = class {
       return;
     }
     this.ws = ws;
+    const connectTimer = setTimeout(() => {
+      if (this.ws !== ws || this.state === "open") return;
+      this.lastError = "connection timed out";
+      this.abandon(ws);
+    }, CONNECT_TIMEOUT_MS);
+    connectTimer.unref?.();
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      clearTimeout(connectTimer);
       this.state = "open";
       this.connectedSinceMs = Date.now();
       this.publishesSinceInbound = 0;
@@ -49588,12 +49596,27 @@ var RelayConn = class {
       if (this.ws !== ws) return;
       const msg = ev?.message;
       this.lastError = typeof msg === "string" && msg ? msg : "connection error";
+      if (this.state !== "open") {
+        clearTimeout(connectTimer);
+        this.abandon(ws);
+      }
     };
     ws.onclose = () => {
+      clearTimeout(connectTimer);
       if (this.ws !== ws) return;
       this.ws = null;
       this.onDown();
     };
+  }
+  /** Give up on a socket that never opened, and schedule a retry. */
+  abandon(ws) {
+    if (this.ws !== ws) return;
+    this.ws = null;
+    try {
+      ws.close();
+    } catch {
+    }
+    this.onDown();
   }
   onDown() {
     const wasOpen = this.state === "open";

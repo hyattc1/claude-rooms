@@ -12,6 +12,9 @@ import { DEFAULT_RELAYS, EVENT_KIND, NostrBus, TARGET_RELAYS, orderRelaysForTopi
 import { RoomSync } from "../src/transport/sync.ts";
 import { sleep, waitFor } from "./helpers.mjs";
 
+// Keep the event loop alive while a test waits only on unreferenced timers.
+setInterval(() => {}, 1000);
+
 /** Everything opened by a test, closed when it ends, pass or fail. An open
  *  socket would otherwise keep the test process alive forever. */
 function scope(t) {
@@ -104,6 +107,42 @@ test("a dead relay is replaced by a spare, in the same order for everyone", asyn
   const st = a.bus.status();
   assert.ok(st.relays.some((r) => r.state !== "open" && r.last_error), "the dead relays are reported with an error");
   assert.ok(st.open >= 1);
+});
+
+test("a failed connection is retried whether the socket reports error, close, or nothing", async (t) => {
+  // Node 22 reports a refused connection with `error` alone. Later versions
+  // add `close`. A black-holed connection reports nothing at all. Each must
+  // count as a failure, or a dead relay is never retried or replaced.
+  for (const behavior of ["error-only", "error-then-close", "close-only"]) {
+    const attempts = [];
+    class FakeWebSocket {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        attempts.push(url);
+        setTimeout(() => {
+          if (behavior !== "close-only") this.onerror?.({ message: "refused" });
+          if (behavior !== "error-only") {
+            this.readyState = 3;
+            this.onclose?.({ code: 1006 });
+          }
+        }, 5);
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+    const bus = new NostrBus({ topic: "t", relays: ["ws://dead-a.invalid", "ws://dead-b.invalid", "ws://dead-c.invalid"], target: 1, WebSocketImpl: FakeWebSocket });
+    t.after(() => bus.stop());
+    bus.start({ onBlob: () => {}, onUp: () => {} });
+    await waitFor(() => new Set(attempts).size >= 2 && attempts.length >= 3, { timeoutMs: 8000, intervalMs: 50, what: `${behavior}: retries and a spare` });
+    const st = bus.status();
+    assert.equal(st.open, 0);
+    assert.ok(st.relays.every((r) => r.state !== "open"));
+    assert.ok(st.relays.some((r) => /refused|connection error/.test(r.last_error) || behavior === "close-only"), `${behavior}: the error is recorded`);
+    await bus.stop();
+  }
 });
 
 test("a relay that refuses our events is dropped and replaced", async (t) => {

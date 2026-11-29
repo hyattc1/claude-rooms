@@ -205,6 +205,9 @@ test("two developers on two machines: create, join, block, release, leave", asyn
   git(connor.cwd, "commit", "-qam", "refresh tokens");
   await connor.hook("Stop", {});
   await waitFor(async () => (await ryan.hook("PreToolUse", editInput(ryan, "src/auth.ts"))).stdout === "", { what: "the file to be released after commit" });
+  // Ryan's agent now holds it. Let that reach Connor before looking at what
+  // Connor's next prompt says.
+  await waitFor(async () => /src\/auth\.ts held by ryan/.test(await connor.tool("read_room_state")), { what: "ryan's hold to reach connor" });
 
   // The next prompt on Connor's side reports what Ryan did.
   // Connor's agent has not been told about the room yet (it was joined by a
