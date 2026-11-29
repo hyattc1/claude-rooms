@@ -217,6 +217,30 @@ test("committing releases the file for the teammate", async () => {
   await close();
 });
 
+test("holds in a second repository, and from a session started outside any repository, are released on commit too", async () => {
+  const hub = new MemoryHub();
+  const parent = tmpDir("rooms-parent-");
+  const a = machine(hub, "connor", { repo: parent });
+  await a.cli("create");
+  const one = makeRepo({ remote: "git@github.com:acme/one.git", files: { "a.ts": "a\n" } });
+  const two = makeRepo({ remote: "git@github.com:acme/two.git", files: { "b.ts": "b\n" } });
+  for (const [repo, rel] of [[one, "a.ts"], [two, "b.ts"]]) {
+    await a.hook("PreToolUse", { tool_name: "Edit", file_paths: [join(repo, rel)] });
+    write(repo, rel, "changed\n");
+    await a.hook("PostToolUse", { tool_name: "Edit", file_paths: [join(repo, rel)] });
+  }
+  await a.hook("Stop");
+  assert.deepEqual(a.session.room.myLockKeys().sort(), ["github.com/acme/one#a.ts", "github.com/acme/two#b.ts"]);
+  assert.equal(a.session.room.view().me.git.repo_id, "github.com/acme/two", "with no repository of its own, the session reports the one it last edited");
+  git(one, "commit", "-qam", "done");
+  await a.hook("Stop");
+  assert.deepEqual(a.session.room.myLockKeys(), ["github.com/acme/two#b.ts"], "the committed file in the other repository is released");
+  git(two, "commit", "-qam", "done");
+  await a.hook("Stop");
+  assert.deepEqual(a.session.room.myLockKeys(), []);
+  await a.session.shutdown();
+});
+
 test("a denied or abandoned edit does not leave a hold behind", async () => {
   const { a, b, close } = await pair();
   // PreToolUse took the hold, then the user rejected the edit: no PostToolUse.

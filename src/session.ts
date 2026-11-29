@@ -130,6 +130,8 @@ export class Session {
   private wakeTimes: number[] = [];
   private unsubscribeRoom: (() => void) | null = null;
   private readonly restoreTried = new Set<string>();
+  /** Working tree root of every repository this session has edited, by id. */
+  private readonly repoRoots = new Map<string, string>();
 
   constructor(opts: SessionOpts) {
     this.version = opts.version;
@@ -312,12 +314,26 @@ export class Session {
     const j = this.joined;
     if (!j) return;
     const before = j.room.view().me.git;
+    // The session's own directory, or failing that the repository it last
+    // edited (an agent started in a parent folder, say).
+    const dir = (await this.resolver.repoFor(this.cwd)) ? this.cwd : ([...this.repoRoots.values()].pop() ?? this.cwd);
     // Fetch commit subjects only when asked or when the head may have moved.
-    let snap = await this.resolver.snapshot(this.cwd, { commits: opts.commits });
+    let snap = await this.resolver.snapshot(dir, { commits: opts.commits });
     if (this.joined !== j) return;
     if (snap && !opts.commits && before && snap.head !== before.head) {
-      snap = (await this.resolver.snapshot(this.cwd, { commits: true })) ?? snap;
+      snap = (await this.resolver.snapshot(dir, { commits: true })) ?? snap;
       if (this.joined !== j) return;
+    }
+    // Holds in other repositories this session touched are released by the
+    // same rule, checked when the turn ends.
+    if (opts.turnEnded) {
+      for (const [repoId, root] of this.repoRoots) {
+        if (repoId === snap?.repo_id) continue;
+        if (!j.room.myLockKeys().some((k) => k.startsWith(`${repoId}#`))) continue;
+        const other = await this.resolver.snapshot(root);
+        if (this.joined !== j) return;
+        if (other) j.room.releaseCleanLocks(other.repo_id, other.all_dirty_files, { includePending: true });
+      }
     }
     if (!snap) {
       j.room.setGit(null);
@@ -354,6 +370,7 @@ export class Session {
       try {
         const f = await this.resolver.shared(p, cwd);
         if (f && !out.some((o) => o.key === f.key)) out.push(f);
+        if (f) this.repoRoots.set(f.repo.id, f.repo.root);
       } catch {
         // an unreadable path is simply not shared
       }

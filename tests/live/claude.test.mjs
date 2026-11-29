@@ -11,7 +11,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -69,6 +70,11 @@ test("a real Claude Code session is blocked from a file its teammate holds", { s
 
   // 1. The real session joins through the slash command.
   const sid = randomUUID();
+  // If the run fails part way, do not leave its membership in the real
+  // plugin data directory.
+  t.after(() => {
+    for (const dir of ["rooms-inline", "rooms-claude-rooms"]) rmSync(join(homedir(), ".claude", "plugins", "data", dir, "sessions", `${sid}.json`), { force: true });
+  });
   const joined = await claude(realRepo, [`/rooms:join ${code}`, "--session-id", sid]);
   console.log("join result:\n" + joined.result);
   assert.match(joined.result, new RegExp(`Joined room ${code} as casey-tester`), "the name comes from git user.name");

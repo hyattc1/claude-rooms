@@ -44717,6 +44717,8 @@ var LIMITS = {
 var CLOCK_SKEW_ALLOWANCE_MS = 2 * 60 * 1e3;
 var OFFLINE_LOCK_GRACE_MS = 3 * 60 * 1e3;
 var OFFLINE_VISIBLE_MS = 8 * 60 * 60 * 1e3;
+var REASSERT_WINDOW_MS = 3e4;
+var REASSERT_MAX_PER_WINDOW = 4;
 var DEFAULT_TERRITORY_TTL_MS = 2 * 60 * 60 * 1e3;
 var TERRITORY_CLAIM_RATE_LIMIT_MS = 15 * 1e3;
 var NOTE_RATE_LIMIT_MS = 10 * 1e3;
@@ -44859,6 +44861,7 @@ var Room = class {
    *  disagrees (a concurrent write from an earlier session of mine, or a
    *  peer overwriting my entry), the document is corrected from it. */
   selfRecord;
+  reasserts = [];
   lastTerritoryClaimMs = 0;
   lastNoteMs = 0;
   destroyed = false;
@@ -44900,11 +44903,15 @@ var Room = class {
    *  current state back on top. */
   reassertSelf() {
     if (this.destroyed) return;
+    const t = performance.now();
+    this.reasserts = this.reasserts.filter((at) => t - at < REASSERT_WINDOW_MS);
+    if (this.reasserts.length >= REASSERT_MAX_PER_WINDOW) return;
     const stored = readActor(this.peerId, this.actors.get(this.peerId));
     if (stored && stored.joined_at_ms > 0 && stored.joined_at_ms < this.selfRecord.joined_at_ms) {
       this.selfRecord = { ...this.selfRecord, joined_at_ms: stored.joined_at_ms };
     }
     if (stored && JSON.stringify(stored) === JSON.stringify(this.selfRecord)) return;
+    this.reasserts.push(t);
     this.doc.transact(() => this.actors.set(this.peerId, this.selfRecord));
   }
   setSessionId(sessionId) {
@@ -50253,6 +50260,8 @@ var Session = class {
   wakeTimes = [];
   unsubscribeRoom = null;
   restoreTried = /* @__PURE__ */ new Set();
+  /** Working tree root of every repository this session has edited, by id. */
+  repoRoots = /* @__PURE__ */ new Map();
   constructor(opts) {
     this.version = opts.version;
     this.now = opts.now ?? Date.now;
@@ -50414,11 +50423,21 @@ var Session = class {
     const j = this.joined;
     if (!j) return;
     const before = j.room.view().me.git;
-    let snap = await this.resolver.snapshot(this.cwd, { commits: opts.commits });
+    const dir = await this.resolver.repoFor(this.cwd) ? this.cwd : [...this.repoRoots.values()].pop() ?? this.cwd;
+    let snap = await this.resolver.snapshot(dir, { commits: opts.commits });
     if (this.joined !== j) return;
     if (snap && !opts.commits && before && snap.head !== before.head) {
-      snap = await this.resolver.snapshot(this.cwd, { commits: true }) ?? snap;
+      snap = await this.resolver.snapshot(dir, { commits: true }) ?? snap;
       if (this.joined !== j) return;
+    }
+    if (opts.turnEnded) {
+      for (const [repoId, root] of this.repoRoots) {
+        if (repoId === snap?.repo_id) continue;
+        if (!j.room.myLockKeys().some((k) => k.startsWith(`${repoId}#`))) continue;
+        const other = await this.resolver.snapshot(root);
+        if (this.joined !== j) return;
+        if (other) j.room.releaseCleanLocks(other.repo_id, other.all_dirty_files, { includePending: true });
+      }
     }
     if (!snap) {
       j.room.setGit(null);
@@ -50450,6 +50469,7 @@ var Session = class {
       try {
         const f = await this.resolver.shared(p, cwd);
         if (f && !out.some((o) => o.key === f.key)) out.push(f);
+        if (f) this.repoRoots.set(f.repo.id, f.repo.root);
       } catch {
       }
     }
