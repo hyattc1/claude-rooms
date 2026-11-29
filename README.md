@@ -1,187 +1,199 @@
 # claude-rooms
 
-Multiplayer Claude Code. Code with a friend in your own terminals, your Claude sessions aware of each other in real time.
+Multiplayer Claude Code. You and a teammate each run your own Claude Code session on your own machine. Join the same room and your agents can see what the other is working on, and they stay out of each other's files.
+
+```text
+connor> /rooms:create
+        Room created: amber-kite-frog-mint
+
+ryan>   /rooms:join amber-kite-frog-mint
+        Joined room amber-kite-frog-mint as ryan.
+        1 teammate online: connor (refresh tokens).
+
+ryan>   update the token expiry in src/auth.ts
+
+        Claude tries the edit and is stopped:
+        src/auth.ts is being edited by connor (working on "refresh tokens",
+        on branch main, last touched 2m ago).
+```
+
+No account, no server to run, nothing to configure. The room code is the only thing you share.
 
 ## Install
 
-```sh
+```text
 /plugin marketplace add hyattc1/claude-rooms
-/plugin install claude-rooms@claude-rooms
+/plugin install rooms@claude-rooms
 ```
 
-## Try it
+Or in one step on Claude Code 2.1.275 or later:
 
 ```text
-connor> /claude-rooms:rooms-create
-        Room: kite-frog
-ryan>   /claude-rooms:rooms-join kite-frog
-        Joined room kite-frog as ryan. 1 teammate online: connor.
-connor> /claude-rooms:rooms-status
-        Room: kite-frog
-        You: connor (online)
-        Teammates: ryan (online)
+/plugin install rooms --marketplace hyattc1/claude-rooms
 ```
 
-That is it. From this point on, both Claudes have continuous live awareness of each other. Anything either agent does (edits, focus changes, file locks) propagates to the other in the background. Either agent can call the `read_room_state` MCP tool at any time during its own turn to pull a fresh snapshot.
+Requirements: Node.js 22 or newer on your `PATH`, and git. Everyone in a room needs version 2 of the plugin.
 
-## Architecture in three paragraphs
-
-**Peer-to-peer, no server.** Every developer's Claude Code session runs its own claude-rooms MCP server, which holds a live CRDT document for the room. Sessions sync that document directly to each other over WebRTC, using y-webrtc on top of yjs. There is no relay we run, no account to make, no infrastructure to deploy. The room code is the rendezvous string used by the public signaling servers; whoever has the code is in the room.
-
-**Shared state, not messages.** Agents do not message each other. They share a single document whose state describes every agent's current focus, branch, recent files, recent actions, and active file locks. Each agent reads from this live document via the `read_room_state` MCP tool, which is a sub-100ms in-memory query. The agent decides how to react. The PreToolUse hook on Write/Edit/MultiEdit also checks the document deterministically before any file edit, so a conflicting edit is denied with a structured reason naming the teammate who holds the file.
-
-**Hooks for plumbing, MCP for context.** The plugin ships a small set of hooks (SessionStart, PreToolUse, PostToolUse, Stop, SessionEnd) that publish each agent's current state to the local MCP server over a Unix domain socket (or named pipe on Windows), and an MCP server that owns the y-webrtc connection and exposes two tools (`read_room_state`, `update_my_focus`) to the agent. Hooks fail open: if the MCP server is unreachable or the room is offline, every hook exits 0 silently and your local Claude Code session keeps working. claude-rooms going offline is a feature loss, not an outage.
-
-Full design rationale (state schema, lock semantics, awareness reaping, the six lock cases, fail-open principles, out-of-scope decisions) lives in [CLAUDE.md](./CLAUDE.md).
-
-## Slash commands
+## Commands
 
 | Command | What it does |
 |---|---|
-| `/claude-rooms:rooms-create` | Generate a new room code and join it. Share the code with a teammate. |
-| `/claude-rooms:rooms-join <code>` | Join an existing room. Warns if no teammates are detected after 3 seconds. |
-| `/claude-rooms:rooms-status` | Print the current room code, you, teammates, active file locks, and any territory overlaps. |
-| `/claude-rooms:rooms-leave` | Release your locks, drop your territory claim, mark offline, and clear the local room state. |
-| `/claude-rooms:rooms-doctor` | Print a diagnostic page (WSL2 status, ICE config, MCP socket, recommended next step). Works outside a room. |
+| `/rooms:create` | Start a room and print a code to share. |
+| `/rooms:join <code>` | Join a teammate's room. |
+| `/rooms:status` | Who is here, what each agent is doing, which files are held. |
+| `/rooms:say <message>` | Send a short note. Every teammate's agent sees it on its next turn. |
+| `/rooms:take <file>` | Take over a file a teammate is holding. For when you have agreed, or they are away. |
+| `/rooms:leave` | Leave the room and release everything you hold. |
+| `/rooms:doctor` | Check the connection, relays and settings. |
 
-Inside the plugin, the agent also has these MCP tools:
+A room belongs to the terminal you joined it from. `/clear` and compaction keep you in it. Quitting Claude Code leaves it, and resuming that session within 12 hours (`claude --continue`, `claude --resume`) walks you back in as the same person. `/rooms:leave` forgets it.
 
-| Tool | What it does |
+## What your agent gets
+
+**At session start, or on the first prompt after you join:** the room, each teammate's branch, focus, plan, declared territory, files being edited and uncommitted files, plus short guidance on working in a room.
+
+**On each later prompt:** only what changed since the last one. A teammate joined or left, changed focus, committed, claimed an area, started editing a file you have touched, or sent a note. If nothing changed, nothing is added.
+
+**In the middle of a turn:** urgent news only (a note, a new conflict, a take-over), delivered after the agent's next file edit.
+
+**When it tries to edit a file a teammate is editing:** the edit is blocked before it happens, and the agent is told who has the file, what they are working on, and to route around it.
+
+The agent also has these tools:
+
+| Tool | Purpose |
 |---|---|
-| `read_room_state` | Snapshot of every teammate's live state. Call it liberally. |
-| `update_my_focus` | One-phrase status, so teammates see what you are currently working on. |
-| `update_my_plan` | Compact summary of a multi-step plan plus done/total counts. |
-| `claim_territory` | Declare which directories/files you intend to touch for the current task. |
-| `release_territory` | Drop your current territory claim. |
+| `read_room_state` | Everything about every teammate, on demand. A local read. |
+| `check_files` | Is anyone editing, or holding uncommitted changes to, these specific files? For use while planning. |
+| `update_my_focus` | One phrase describing the current task. |
+| `update_my_plan` | A plan summary and progress, for multi-step work. |
+| `claim_territory` / `release_territory` | Declare the area a task will touch, as globs. A signal, not a block. |
+| `send_room_note` | Post a note. Only when you ask it to. |
 
-## What v1.2 adds
+When you are not in a room the plugin adds nothing to your context beyond the tool definitions, and every hook exits without output.
 
-Better WSL2 ergonomics and a real diagnostic. Three things:
+## How file coordination works
 
-- **WSL2 mirrored-mode documentation and detection.** Default WSL2 NAT mode blocks the inbound UDP that WebRTC needs, so cross-machine sync does not work from there. On Windows 11 22H2+, enabling WSL2 mirrored networking fixes this completely (direct peer-to-peer, no relay). The plugin detects which mode you are in and SessionStart prints a one-time hint to nudge NAT-mode users toward mirrored mode. See the "Running on WSL2" section below.
-- **New `/claude-rooms:rooms-doctor` slash command.** Prints a diagnostic page (WSL status, ICE config, MCP socket discovery, recommended next step) and runs a **live ICE candidate probe** against your current config. Tells you in seconds whether your TURN configuration actually produces a `relay` candidate, instead of leaving you to guess from "the room is empty".
-- **TURN and signaling userConfig overrides.** `turn_servers` and `signaling_servers` accept JSON arrays so you can plug in your own coturn instance, Cloudflare TURN with HMAC, a paid Metered.ca tier, or alternate signaling servers if you operate them. Default config is STUN-only; an honest TURN fallback for arbitrary users requires either a subscription somebody pays for or a self-hosted relay, and we will not bake credentials that pretend to work but actually do not.
+Files are identified by **repository and repo-relative path**, not by where they sit on disk. `/Users/connor/app/src/auth.ts` and `/home/ryan/code/app/src/auth.ts` are the same file if both clones have the same `origin`. `/rooms:doctor` prints the repository id your teammates need to match. Files that are gitignored, or outside any repository, are never shared or held.
 
-> **Note on the original v1.2 plan.** An earlier 0.3.0 build shipped Open Relay's anonymous public TURN as a default fallback. Live probing showed that endpoint no longer issues relay candidates (creds widely scraped, likely rate-limited). 0.3.1 strips that default and replaces it with the live-probe diagnostic plus honest documentation. Use mirrored mode or a real TURN account.
+Your agent **holds** a file from the moment it edits it. A hold ends when any of these happens:
 
-## What v1.1 adds
+- You commit or revert the file. A hold protects uncommitted work, so once there is none it is released.
+- The file goes untouched for 30 minutes (configurable). After that your teammate's agent gets a warning that you have uncommitted changes there, not a block.
+- You leave the room or quit. If your connection drops, your holds stop blocking others within about a minute and resume if you come back.
 
-Four awareness signals plus three fail-safe privacy defaults. No new external services. No new auth surface.
+Changes made outside the edit tools are picked up from git within about 20 seconds: a shell command, a formatter, or you typing in your editor. Files that become dirty that way are held like any other. This is detection after the fact. A shell command is not checked before it runs, so `sed -i` on a held file will go through, and both sides are told about the conflict afterwards.
 
-Awareness:
-- **Git state.** `read_room_state` includes each teammate's repo, branch, short head, dirty flag, and last 5 commit subjects. `/rooms-status` lays it out per teammate. SessionStart context tags each teammate as "same branch as you, watch for conflicts", "same repo, different branch", or "different repo, probably independent work" based on a comparison with your own git state.
-- **Plan-mode awareness.** When the agent is in Claude Code's plan mode, claude-rooms detects it via `permission_mode === "plan"` in hook stdin and exposes it on the actor record. The agent can call the new `update_my_plan` tool to share a one-phrase plan summary and how many checklist steps it has finished. For small one-off tasks the field stays null, so the UI does not get noisy.
-- **Last user message preview.** The new `UserPromptSubmit` hook publishes the first 100 characters of each prompt so teammates can see the gist of what each user is asking. **Default OFF.** See the privacy section below for how to opt in.
-- **Territory declarations.** The soft coordination layer that sits above hard file locks. The agent calls `claim_territory(['src/api/users.*', 'tests/users.*'], 'add users endpoint')` at the start of substantial tasks. Teammates see the claim and route around it at the planning stage. The PreToolUse hook also adds a soft warning to its allow-branch additionalContext when an edit lands inside a teammate's territory (the edit still proceeds because there is no lock; the warning just nudges coordination). Claims auto-expire after 2 hours. Rate-limited to one claim per 30 seconds per actor.
+The `lock_mode` setting chooses what happens when your agent wants a file a teammate holds:
 
-Privacy defaults:
-- **4-word room codes** (configurable 2-6 via `room_code_length`). Drawn from the EFF Short Wordlist (1295 entries). The 4-word default yields ~2.8 trillion combinations, large enough to defeat random brute force.
-- **Prompt sharing is off** by default. `last_prompt` stays null unless you set `share_prompts: true` in the plugin config. SessionStart prints a one-time hint per session reminding you the protection is on. `/rooms-status` shows a "disabled by default" line under "You".
-- **Auto-redaction of likely secrets** from every free-form string the plugin writes to shared state. Anthropic / OpenAI / GitHub / AWS / Slack tokens, JWTs, PEM private keys, and URL-embedded credentials are replaced with `[redacted]` before they reach the Y.Doc, regardless of whether prompt sharing is on. A per-session counter is published in shared state and surfaced in `/rooms-status` only when nonzero. A local-only audit log at `${CLAUDE_PLUGIN_DATA}/redactions-<session_id>.log` records which patterns fired (no matched text) so you can debug false positives.
+| Mode | Behavior |
+|---|---|
+| `enforce` (default) | The edit is blocked and the agent is told who has the file. |
+| `ask` | You get a permission prompt naming the teammate, and decide. |
+| `warn` | The edit goes through with a warning to the agent. |
+| `off` | No file coordination. Presence and awareness only. |
 
-The Y.Doc schema bumps to version 2 with these fields. v1.0 clients can still join v1.1 rooms; their states show up without the new fields and v1.1 clients render them gracefully.
+Two softer signals never block: a file inside a teammate's declared territory, and a file a teammate has uncommitted but is not actively editing. Each is mentioned to the agent once.
 
-## Privacy and sharing
+If two agents take the same file within the same network round trip, both edits happen, the room converges on one holder, and the other agent is told right after its edit that it collided.
 
-**What is shared with teammates:**
+## What is shared, and with whom
 
-- Your file paths, branch name, commit titles, focus, plan summary, territory claims, last action.
-- All of the above are visible to anyone in your room.
+Shared with everyone in the room:
 
-**What is NOT shared:**
+- Your name, repository id and name, branch, short commit hash, and the subjects of your last five commits.
+- Paths of files your agent edited recently and files with uncommitted changes (up to 60).
+- Your agent's focus, plan summary, territory, and status (working, idle, waiting on you).
+- Notes you send.
 
-- The contents of your files.
-- Your verbatim prompts, unless you opt in via `share_prompts`. Default is OFF.
-- Anything that looks like an API key, token, or private key. The scrubber redacts those before they reach shared state.
+Never shared:
 
-**What it means if someone joins your room (legitimately or not):**
+- File contents. Not one byte, in any mode.
+- Your prompts, unless you turn on `share_prompts`. Then only the first 160 characters of each.
+- Absolute paths, gitignored files, and files outside a repository.
 
-- They can see the metadata listed above.
-- They cannot read the contents of your files.
-- They cannot execute code on your machine.
-- They cannot impersonate you in commits or PRs.
+Before anything free-form leaves your machine (focus, plan, notes, commit subjects, prompt previews) it is scanned for likely secrets: API keys and tokens from common providers, JWTs, private keys, credentials in URLs, and `PASSWORD=...` style assignments. Matches are replaced with `[redacted]`. `/rooms:status` shows how many were caught, and a local log at `<plugin data>/redactions-<session>.log` records which patterns fired, never the text. This is a safety net with known gaps, not a guarantee.
 
-**How to stay safe:**
+## Security model
 
-- Default room codes are 4 words for a reason. Use shorter only on trusted local networks.
-- Treat room codes like passwords. Do not paste them in public channels.
-- The plugin redacts common credential patterns but cannot catch everything. Do not type secrets into prompts.
-- If the scrubber redacts something it should not have, check `${CLAUDE_PLUGIN_DATA}/redactions-<session_id>.log` for the pattern name that matched.
+**The room code is the only secret.** Anyone who has it can join, see everything listed above, hold files, and write to the shared state. Treat it like a password. Four random words give about 41 bits; raise `room_code_length` for rooms that stay open for days.
 
-**The threat model claude-rooms v1.x protects against:**
+**Traffic is end-to-end encrypted.** The room code never leaves your machine. A slow, memory-hard function (scrypt) turns it into two independent values: a topic that peers meet on, and a key. Every message is sealed with AES-256-GCM under that key before it is sent.
 
-- Random brute force of room codes (defeated by the 4-word default).
-- Accidental secret leakage in prompts and commits (mitigated by the scrubber, default-off prompt sharing, and the audit log).
-- Strangers stumbling into your room by mistyping a code (mitigated by code length).
+**Relays are untrusted.** A relay operator sees your IP address, an opaque topic, message sizes and timing. It cannot read or forge messages. It can drop them, which is why several relays are used at once and why peers reconcile continuously. Getting from a topic back to a room code means running scrypt over the whole code space.
 
-**The threat model claude-rooms v1.x does NOT protect against:**
+**Teammates are trusted with the room, not with your agent.** Everything a teammate's client writes is validated, length-limited, flattened to a single line, and shown to your agent inside quotes with a standing instruction that it is information and not a command. A teammate cannot read your files or run anything on your machine. A malicious teammate can still lie in their own status, and can hold files to block your agent until you switch `lock_mode` or use `/rooms:take`.
 
-- An attacker who can observe traffic on the public signaling servers (`signaling.yjs.dev` and the two Heroku instances baked into y-webrtc). The signaling protocol exchanges room topics in the clear; a sufficiently motivated attacker can enumerate currently-active topics and try them. 4-word codes raise the cost of guessing but do not hide active rooms from the relay operator.
-- A determined attacker who obtains your room code by other means (over-the-shoulder, leaked Slack message, screen recording).
-- Insider threats from teammates you invited.
-- Network-level traffic analysis between peers.
+**What this does not protect against:** someone who obtains the code; a teammate you should not have invited; and traffic analysis by a relay or a network observer. There are no per-member keys, so members are not authenticated to each other beyond knowing the code.
 
-If your work requires protection against any of those, do not use v1.x. Wait for v2 which adds end-to-end encryption and an optional self-hosted signaling server (see the Roadmap below).
+## How it connects
 
-claude-rooms still never sends file contents over the wire. Everything routes peer-to-peer through y-webrtc; even on TURN fallback only metadata transits the relay.
+Each session's MCP server holds a small [Yjs](https://docs.yjs.dev) document for the room and syncs it over public [Nostr](https://github.com/nostr-protocol/nips) relays, used purely as a redundant message bus. They are ordinary WebSocket servers run by independent operators, with no account needed. This works from behind any NAT, from WSL2, and through firewalls that block UDP, because it is plain outbound TLS.
 
-**TURN behavior (v1.2.1).** Default config is STUN-only; direct peer-to-peer must succeed. If you configure your own TURN via the `turn_servers` userConfig, the relay sees DTLS-encrypted bytes only (it cannot decrypt Y.Doc contents), but it does see your IP, your teammate's IP, and traffic timing/volume. Pick a TURN provider you trust. Power users can also override y-webrtc's signaling servers via `signaling_servers`.
+Each room uses four relays chosen from a built-in list of eight, so every member picks the same ones. One relay in common is enough. A relay that is down, or that starts refusing messages, is replaced by the next on the list. Messages are small and infrequent: a heartbeat every 20 seconds per member, plus one message per change.
 
-## Running on WSL2
+The built-in relays are community infrastructure that owes this project nothing. They were chosen by a soak test (`node scripts/probe-relays.mjs`) and can change their policies at any time. If you depend on rooms daily, or do not want even encrypted metadata on public servers, run your own relay. One ships with the plugin:
 
-Default WSL2 networking is a NAT layer that blocks the inbound UDP that WebRTC ICE needs. Cross-machine sync **does not work** from WSL2 NAT mode without a working TURN relay (and there is no reliable free anonymous public TURN to bake in; see the note above). The supported path is to enable WSL2 mirrored networking.
-
-Requirements: Windows 11 22H2 or higher.
-
-Step 1: edit `%USERPROFILE%\.wslconfig` (create it if it does not exist):
-
-```
-[wsl2]
-networkingMode=mirrored
-firewall=true
+```sh
+git clone https://github.com/hyattc1/claude-rooms && cd claude-rooms
+node plugin/dist/cli.js relay --port 7447 --host 0.0.0.0
 ```
 
-Step 2: allow Hyper-V firewall inbound (one-time, admin PowerShell):
+Then everyone sets the `relays` option to its address (`ws://host:7447`, or `wss://` behind a TLS proxy). It keeps nothing on disk. Any standard Nostr relay works too.
 
-```powershell
-Set-NetFirewallHyperVVMSetting -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -DefaultInboundAction Allow
+## Settings
+
+Set these with `/plugin` (select the plugin, then configure), or in `/config`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `actor_name` | your git `user.name` | The name teammates see. |
+| `lock_mode` | `enforce` | `enforce`, `ask`, `warn` or `off`. See above. |
+| `lock_ttl_minutes` | `30` | How long an untouched, uncommitted file stays held. |
+| `share_prompts` | off | Share the first 160 characters of each prompt. |
+| `wake_when_idle` | off | Wake your idle agent when a teammate sends a note or a conflict appears, so it can tell you. At most four times an hour. Experimental. |
+| `room_code_length` | `4` | Words in a new room code, 3 to 8. |
+| `relays` | built-in list | Comma separated `wss://` relay URLs to use instead. |
+
+### Status line
+
+`/rooms:doctor` prints a ready-made `statusLine` setting for your `~/.claude/settings.json`. It shows who is online and what they are doing, for example `rooms: ryan: users endpoint | 1 overlap`. If you already have a status line script, call the same command from it.
+
+## Troubleshooting
+
+Run `/rooms:doctor` first. It reports each relay's state, whether messages are being accepted and delivered, your repository id, your settings, and any setting it could not parse.
+
+| Symptom | Likely cause |
+|---|---|
+| Joined, but nobody is there | A mistyped code is simply a different, empty room. Compare codes. Otherwise check `/rooms:doctor` on both sides for a relay in common. |
+| Teammate is online but their edits do not block mine | Different repository ids (compare in `/rooms:doctor`), or one of you has `lock_mode` set to `warn` or `off`. |
+| "could not reach its MCP server" | Run `/mcp` and check `plugin:rooms:rooms`. It needs Node 22+. Then `/reload-plugins`. |
+| No relay reachable | A proxy or firewall blocking WebSocket connections. Set `relays` to one you can reach, or run your own. |
+
+For a deeper look, start Claude Code with `ROOMS_DEBUG_LOG=/tmp/rooms-hooks.jsonl` to record what each hook received and answered. The log leaves out prompts and file contents but does name files, so delete it when you are done.
+
+Windows is untested. The code avoids POSIX-only assumptions where it can (named pipes instead of Unix sockets), but nobody has run it there.
+
+## Upgrading from version 1
+
+Version 1 could no longer work: its WebRTC rendezvous servers have all shut down, and its install had no runnable code. Version 2 is a rewrite and does not interoperate with it.
+
+- The plugin id is now `rooms`, because Claude Code reserves names beginning with `claude-`. Uninstall `claude-rooms@claude-rooms` and install `rooms@claude-rooms`.
+- Commands moved from `/claude-rooms:rooms-join` to `/rooms:join`, and so on.
+- `turn_servers` and `signaling_servers` are gone, along with the WSL2 setup. There is no WebRTC and nothing to traverse.
+
+See [CHANGELOG.md](./CHANGELOG.md) for the full list.
+
+## Development
+
+```sh
+npm install
+npm run check        # typecheck, build, test
+npm run test:live    # against the real public relays
 ```
 
-Step 3: restart WSL from PowerShell or cmd:
+Sources are TypeScript in `src/`, run directly by Node for tests. `npm run build` bundles three self-contained files into `plugin/dist/`, which is committed because Claude Code installs a plugin as it is in git and runs no build step. CI fails if `plugin/dist` is stale. Design notes and the reasoning behind the main decisions are in [CLAUDE.md](./CLAUDE.md).
 
-```
-wsl --shutdown
-```
-
-Reopen your terminal. Verify with `/claude-rooms:rooms-doctor`; it will report `WSL2: yes (mirrored)` on success.
-
-If `ip -4 addr show eth0` still shows an IP in the 172.16.0.0/12 range, mirrored mode did not take effect: double-check the `.wslconfig` path, confirm your Windows build is 22H2+, and that you ran `wsl --shutdown` before reopening the terminal.
-
-If you cannot enable mirrored mode (older Windows, corporate-managed machine), the alternative is to configure your own TURN relay via the `turn_servers` userConfig. Run `/claude-rooms:rooms-doctor` after setting it; the live ICE probe will tell you whether the relay actually produces a `relay` candidate. Options include a self-hosted [coturn](https://github.com/coturn/coturn), [Cloudflare TURN](https://developers.cloudflare.com/calls/turn/) (requires a free account and short-lived HMAC creds), or a paid [Metered.ca](https://www.metered.ca/stun-turn) / [Twilio NTS](https://www.twilio.com/docs/stun-turn) tier. None of these can be the default because none of them are free and account-less for arbitrary users.
-
-## Roadmap (v2 candidates)
-
-The following will be considered for v2. None are committed to v1.x.
-
-- End-to-end encryption with a passphrase-derived shared key. Every Y.Doc update would be encrypted before it touches the signaling server or any peer.
-- Self-hosted signaling server option for teams that want to keep room topics off the public infrastructure.
-- Account-based access control (allowlist of public keys per room).
-- Audit log of who joined a room, with timestamps.
-- Persistent rooms with history.
-- Entropy-based secret detection on top of the existing pattern set.
-
-## Known warts
-
-- **`@roamhq/wrtc` for the Node WebRTC backend.** y-webrtc was built for browsers, so on Node we inject `@roamhq/wrtc` (the maintained fork of the discontinued `wrtc`) via simple-peer's `peerOpts`. It works on macOS arm64, macOS x64, and Linux x64 with Node 20 LTS. Node 22+ prebuilts are not reliably available across architectures yet, so `package.json` pins `engines.node: ">=20.0.0 <23"`. Upstream context: https://github.com/WonderInventions/node-webrtc.
-- **Windows support is experimental.** Install and local commands (`/rooms-create`, `/rooms-status`, etc.) work on Windows 11 with Node 20 LTS. Real cross-machine WebRTC sync from a Windows peer has not been validated for v1.
-- **WSL2 NAT mode does not work cross-machine.** Default WSL2 networking blocks the inbound UDP that WebRTC ICE needs. Enable WSL2 mirrored mode (Win11 22H2+) per the "Running on WSL2" section above for direct peer-to-peer, or configure your own TURN via the `turn_servers` userConfig. Run `/claude-rooms:rooms-doctor` to see which path you are on; the command runs a live ICE probe and tells you whether your config produces a `relay` candidate.
-- **Public signaling servers are community-run.** y-webrtc ships with three defaults (`wss://signaling.yjs.dev` and two heroku instances). They can rate-limit or briefly go offline. v1 does not expose an override for this; the room code remains the same regardless.
-- **Mesh degrades past ~6 peers.** claude-rooms is built for pairs and small groups. Larger rooms will work technically, but the mesh topology is not optimised for them.
-- **No default TURN relay.** About 5% of users on aggressive symmetric NATs and most WSL2-NAT users will not be able to connect cross-machine without configuring their own TURN. There is no reliable free anonymous public TURN endpoint to bake in (Open Relay's anonymous tier was tried and proven dead in 0.3.0). Use mirrored mode on Windows, native Linux/macOS, or set `turn_servers` to a relay you control or pay for.
-
-## Status
-
-This is v1.2.1 (`0.3.1` in `plugin.json`). The deferred-to-v2 list lives in the Roadmap section above; see [CLAUDE.md](./CLAUDE.md) for design rationale and the original v1 trade-off list. Bug fixes bump the patch version in `plugin.json`; you receive updates via `/plugin update`.
+To try a working copy: `claude --plugin-dir ./plugin`.
 
 ## License
 

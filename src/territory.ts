@@ -1,45 +1,40 @@
-// Glob matching for territory claims. Uses minimatch with gitignore-style
-// patterns. Paths and globs are normalized to POSIX-forward-slash before
-// matching.
+// Glob matching for territory claims. Patterns are repo-relative and follow
+// the conventions people know from .gitignore:
+//
+//   src/auth/**     everything under src/auth
+//   src/auth        the same (a bare path covers the file or the directory)
+//   *.md            any markdown file at any depth
+//   docs/*.md       markdown files directly under docs
 
-import { minimatch } from "minimatch";
+import picomatch from "picomatch";
 
-import type { TerritoryClaim } from "./shared-state.js";
+const cache = new Map<string, (path: string) => boolean>();
 
-function toPosix(p: string): string {
-  return p.replace(/\\/g, "/");
+function compile(glob: string): (path: string) => boolean {
+  const hit = cache.get(glob);
+  if (hit) return hit;
+  let g = glob.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+  const patterns: string[] = [];
+  if (g.endsWith("/")) g = g + "**";
+  patterns.push(g);
+  // A bare path with no wildcard also covers everything beneath it.
+  if (!/[*?[\]{}!]/.test(g)) patterns.push(g.replace(/\/+$/, "") + "/**");
+  let fn: (path: string) => boolean;
+  try {
+    const matchers = patterns.map((p) => picomatch(p, { dot: true, basename: !p.includes("/"), nonegate: true }));
+    fn = (path) => matchers.some((m) => m(path));
+  } catch {
+    fn = () => false;
+  }
+  if (cache.size > 500) cache.clear();
+  cache.set(glob, fn);
+  return fn;
 }
 
-export function matchAny(file: string, globs: string[]): boolean {
-  const f = toPosix(file);
+export function globsMatch(path: string, globs: readonly string[]): boolean {
+  const p = path.replace(/\\/g, "/");
   for (const g of globs) {
-    if (minimatch(f, toPosix(g), { matchBase: false, dot: true })) return true;
+    if (g && compile(g)(p)) return true;
   }
   return false;
-}
-
-export interface OverlapHit {
-  file: string;
-  teammate: string;
-  purpose: string;
-}
-
-export function findOverlaps(
-  files: string[],
-  teammates: Array<{ actor: string; territory: TerritoryClaim | null | undefined }>
-): OverlapHit[] {
-  const out: OverlapHit[] = [];
-  for (const file of files) {
-    for (const t of teammates) {
-      if (!t.territory || !Array.isArray(t.territory.globs) || t.territory.globs.length === 0) continue;
-      if (matchAny(file, t.territory.globs)) {
-        out.push({ file, teammate: t.actor, purpose: t.territory.purpose });
-      }
-    }
-  }
-  return out;
-}
-
-export function isExpiredClaim(claim: TerritoryClaim, now = Date.now()): boolean {
-  return now - claim.claimed_at_ms > claim.ttl_ms;
 }

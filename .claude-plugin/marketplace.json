@@ -1,16 +1,22 @@
 {
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "claude-rooms",
   "owner": {
-    "name": "Connor Hyatt"
+    "name": "Connor Hyatt",
+    "url": "https://github.com/hyattc1"
   },
-  "description": "Multiplayer Claude Code. Live shared state between developers running their own Claude Code sessions.",
+  "description": "Multiplayer Claude Code: live shared state and file coordination between developers running their own sessions.",
   "plugins": [
     {
-      "name": "claude-rooms",
-      "source": "./",
-      "description": "Multiplayer Claude Code plugin.",
+      "name": "rooms",
+      "source": "./plugin",
+      "description": "Multiplayer Claude Code. Each developer runs their own session; their agents share live state and stay out of each other's files.",
       "category": "collaboration",
-      "tags": ["multiplayer", "collaboration", "webrtc", "yjs"]
+      "tags": [
+        "multiplayer",
+        "collaboration",
+        "pair-programming"
+      ]
     }
   ]
 }

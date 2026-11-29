@@ -1,0 +1,102 @@
+{
+  "name": "rooms",
+  "displayName": "claude-rooms",
+  "version": "2.0.0",
+  "description": "Multiplayer Claude Code. Each developer runs their own session; their agents share live state and stay out of each other's files.",
+  "author": {
+    "name": "Connor Hyatt",
+    "url": "https://github.com/hyattc1"
+  },
+  "repository": "https://github.com/hyattc1/claude-rooms",
+  "homepage": "https://github.com/hyattc1/claude-rooms",
+  "license": "MIT",
+  "keywords": [
+    "multiplayer",
+    "collaboration",
+    "pair-programming",
+    "file-locking",
+    "presence",
+    "yjs"
+  ],
+  "network": {
+    "hosts": [
+      "nos.lol",
+      "nostr.mom",
+      "relay.nostr.net",
+      "purplerelay.com",
+      "relay.snort.social",
+      "nostr.data.haus",
+      "nostr.sathoarder.com",
+      "relay.dwadziesciajeden.pl"
+    ]
+  },
+  "userConfig": {
+    "actor_name": {
+      "type": "string",
+      "title": "Your name in rooms",
+      "description": "Short name teammates see for you. Leave empty to use your git user.name."
+    },
+    "lock_mode": {
+      "type": "string",
+      "title": "When a teammate is editing a file",
+      "description": "enforce: block your agent's edit and tell it who has the file. ask: pause and let you decide. warn: allow the edit with a warning. off: no file coordination.",
+      "options": [
+        "enforce",
+        "ask",
+        "warn",
+        "off"
+      ],
+      "default": "enforce"
+    },
+    "lock_ttl_minutes": {
+      "type": "number",
+      "title": "Release an untouched file after (minutes)",
+      "description": "A file your agent edited stays held until you commit or revert it, or until it has gone this long without another edit.",
+      "default": 30,
+      "min": 1,
+      "max": 1440
+    },
+    "share_prompts": {
+      "type": "boolean",
+      "title": "Share a preview of your prompts",
+      "description": "Show teammates the first 160 characters of each prompt you send. Off by default. Likely secrets are redacted either way, but only turn this on if you are comfortable with teammates reading what you type.",
+      "default": false
+    },
+    "wake_when_idle": {
+      "type": "boolean",
+      "title": "Wake your agent for urgent room events",
+      "description": "When your agent is idle and a teammate sends a note or a conflict appears, wake it so it can tell you. Off by default. Limited to a few wakes per hour.",
+      "default": false
+    },
+    "room_code_length": {
+      "type": "number",
+      "title": "Words in a new room code",
+      "description": "The room code is the only secret protecting a room. Four words is the default. Use more for rooms that stay open a long time.",
+      "default": 4,
+      "min": 3,
+      "max": 8
+    },
+    "relays": {
+      "type": "string",
+      "title": "Relay servers",
+      "description": "Comma separated wss:// URLs of Nostr relays to use instead of the built-in public list. Everyone in a room must be able to reach at least one relay in common. Leave empty for the defaults."
+    }
+  },
+  "mcpServers": {
+    "rooms": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/dist/server.js"
+      ],
+      "env": {
+        "CLAUDE_PLUGIN_OPTION_ACTOR_NAME": "${user_config.actor_name}",
+        "CLAUDE_PLUGIN_OPTION_LOCK_MODE": "${user_config.lock_mode}",
+        "CLAUDE_PLUGIN_OPTION_LOCK_TTL_MINUTES": "${user_config.lock_ttl_minutes}",
+        "CLAUDE_PLUGIN_OPTION_SHARE_PROMPTS": "${user_config.share_prompts}",
+        "CLAUDE_PLUGIN_OPTION_WAKE_WHEN_IDLE": "${user_config.wake_when_idle}",
+        "CLAUDE_PLUGIN_OPTION_ROOM_CODE_LENGTH": "${user_config.room_code_length}",
+        "CLAUDE_PLUGIN_OPTION_RELAYS": "${user_config.relays}"
+      }
+    }
+  }
+}
