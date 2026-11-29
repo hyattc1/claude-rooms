@@ -1,391 +1,478 @@
-// Newline-delimited JSON-RPC over a Unix domain socket (POSIX) or named pipe
-// (Windows). Used for hook-to-MCP-server communication within the same
-// Claude Code session.
+// Local IPC between the MCP server (which owns the room) and the short-lived
+// hook and CLI processes. Newline-delimited JSON over a Unix domain socket,
+// or a named pipe on Windows.
 //
-// Discovery (per the plan, Section 2):
-//   - The MCP server publishes its socket path into two registry files:
-//       ${CLAUDE_PLUGIN_DATA}/sockets/by-ppid-<process.ppid>.json
-//       ${CLAUDE_PLUGIN_DATA}/sockets/by-session-<session_id>.json
-//   - Hooks share PPID with the MCP server (both are direct children of
-//     Claude Code), so they can look up by-ppid immediately on first call.
-//   - Slash commands run inside the Bash tool and do NOT share PPID; they
-//     use CLAUDE_CODE_SESSION_ID from env to look up by-session.
-//   - The MCP server only knows its own session id once the first hook
-//     tells it (the env var inherited by an MCP subprocess can be stale
-//     from a parent Claude Code instance, confirmed by Phase 0 Spike).
+//   request:  {"id":"1","method":"hook","params":{...}}
+//   response: {"id":"1","result":...}  or  {"id":"1","error":"message"}
 //
-// Wire protocol: newline-delimited JSON, one request or response per line.
-// Request:  {"id": "1", "method": "get_state", "params": {...}}
-// Response: {"id": "1", "result": ...}  or  {"id": "1", "error": "msg"}
+// Discovery. One MCP server runs per Claude Code process. It writes two kinds
+// of registry file under <data>/sockets:
+//
+//   pid-<claude pid>.json       written at startup, keyed on the server's parent
+//   session-<session id>.json   written when a client first names its session
+//
+// A client finds its server by session id first, then by walking its own
+// process ancestry until it reaches a pid with a registry file. That second
+// path is what makes the very first hook of a session work, and it is why two
+// Claude Code windows in the same directory never cross wires. If neither
+// matches and exactly one live server exists, the client uses it. With more
+// than one candidate it gives up, and the caller fails open.
 
-import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync, readdirSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { homedir, platform, tmpdir } from "node:os";
-import { createServer, createConnection, type Server as NetServer, type Socket } from "node:net";
-import { createHash, randomBytes } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { createConnection, createServer, type Server as NetServer, type Socket } from "node:net";
+import { platform, tmpdir, userInfo } from "node:os";
+import { join } from "node:path";
+
+import { ensurePrivateDir, isSafeId, socketsDir } from "./paths.ts";
 
 const IS_WINDOWS = platform() === "win32";
+const MAX_LINE_BYTES = 4 * 1024 * 1024;
+/** sun_path is 104 bytes on macOS and 108 on Linux, including the NUL. */
+const MAX_SOCKET_PATH = 100;
 
-function dataDir(): string {
-  const env = process.env.CLAUDE_PLUGIN_DATA;
-  if (env) return env;
-  return join(homedir(), ".claude", "plugins", "data", "claude-rooms-fallback");
+export interface SocketManifest {
+  socket_path: string;
+  server_pid: number;
+  parent_pid: number;
+  started_at_ms: number;
+  cwd: string;
+  version: string;
 }
 
-function socketsDir(): string {
-  return join(dataDir(), "sockets");
+function pidManifestPath(pid: number): string {
+  return join(socketsDir(), `pid-${pid}.json`);
 }
 
-function manifestByPpid(ppid: number): string {
-  return join(socketsDir(), `by-ppid-${ppid}.json`);
+function sessionManifestPath(sessionId: string): string {
+  if (!isSafeId(sessionId)) throw new Error("invalid session id");
+  return join(socketsDir(), `session-${sessionId}.json`);
 }
 
-function manifestBySession(sessionId: string): string {
-  if (!/^[A-Za-z0-9_.\-]+$/.test(sessionId)) {
-    throw new Error(`invalid session id: ${sessionId}`);
-  }
-  return join(socketsDir(), `by-session-${sessionId}.json`);
-}
-
-function manifestByCwdHash(cwd: string): string {
-  const h = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
-  return join(socketsDir(), `by-cwd-${h}.json`);
-}
-
-// Compute an MCP-side socket path. On POSIX, the socket lives inside
-// CLAUDE_PLUGIN_DATA. On Windows, we use a \\.\pipe\ path.
-//
-// POSIX socket paths have an OS-enforced length limit (~104 chars on macOS,
-// ~108 on Linux). CLAUDE_PLUGIN_DATA paths inside the user's home dir can be
-// long. If we exceed the limit, we fall back to a path under os.tmpdir().
 function chooseSocketPath(): string {
   if (IS_WINDOWS) {
-    const id = randomBytes(8).toString("hex");
-    return `\\\\.\\pipe\\claude-rooms-${process.pid}-${id}`;
+    return `\\\\.\\pipe\\rooms-${process.pid}-${randomBytes(6).toString("hex")}`;
   }
-  const dir = socketsDir();
-  const ideal = join(dir, `mcp-${process.pid}.sock`);
-  if (ideal.length <= 100) return ideal;
-  // Fallback: short path under tmp, still unique per process.
-  return join(tmpdir(), `cr-${process.pid}.sock`);
-}
-
-interface SocketManifest {
-  socket_path: string;
-  mcp_pid: number;
-  started_at_ms: number;
-}
-
-type Handler = (params: unknown) => Promise<unknown> | unknown;
-
-export interface RpcServerOpts {
-  /** Called when the first client identifies its session id, so the server
-   *  can publish the by-session registry entry. May fire more than once if
-   *  multiple sessions ever share an MCP (they should not, but we handle it). */
-  onSessionIdLearned?(sessionId: string): void;
-}
-
-export class IpcServer {
-  private server: NetServer | null = null;
-  private socketPath: string;
-  private handlers = new Map<string, Handler>();
-  private opts: RpcServerOpts;
-  private learnedSessionIds = new Set<string>();
-  private connectedClients = new Set<Socket>();
-
-  constructor(opts: RpcServerOpts = {}) {
-    this.opts = opts;
-    this.socketPath = chooseSocketPath();
-  }
-
-  on<T = unknown, R = unknown>(method: string, handler: (params: T) => Promise<R> | R): void {
-    this.handlers.set(method, handler as Handler);
-  }
-
-  async start(): Promise<void> {
-    mkdirSync(socketsDir(), { recursive: true });
-    if (!IS_WINDOWS) {
-      // Remove any stale socket file from a prior crashed run.
-      try { unlinkSync(this.socketPath); } catch { /* not present */ }
-    }
-    await new Promise<void>((resolve, reject) => {
-      this.server = createServer((sock) => this.handleClient(sock));
-      this.server.once("error", reject);
-      this.server.listen(this.socketPath, () => {
-        this.server!.off("error", reject);
-        resolve();
-      });
-    });
-    this.publishByPpid();
-    // Best-effort registry entry keyed on the cwd-hash of the MCP's process,
-    // so slash commands have a discovery path even if no hook has ever
-    // identified the session yet.
-    this.publishByCwdHash();
-  }
-
-  private publishByPpid(): void {
-    const manifest: SocketManifest = {
-      socket_path: this.socketPath,
-      mcp_pid: process.pid,
-      started_at_ms: Date.now(),
-    };
-    const p = manifestByPpid(process.ppid);
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, JSON.stringify(manifest, null, 2), { encoding: "utf8", mode: 0o600 });
-  }
-
-  private publishByCwdHash(): void {
-    const manifest: SocketManifest = {
-      socket_path: this.socketPath,
-      mcp_pid: process.pid,
-      started_at_ms: Date.now(),
-    };
-    const p = manifestByCwdHash(process.cwd());
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, JSON.stringify(manifest, null, 2), { encoding: "utf8", mode: 0o600 });
-  }
-
-  publishBySession(sessionId: string): void {
-    if (this.learnedSessionIds.has(sessionId)) return;
-    this.learnedSessionIds.add(sessionId);
-    const manifest: SocketManifest = {
-      socket_path: this.socketPath,
-      mcp_pid: process.pid,
-      started_at_ms: Date.now(),
-    };
-    const p = manifestBySession(sessionId);
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, JSON.stringify(manifest, null, 2), { encoding: "utf8", mode: 0o600 });
-    this.opts.onSessionIdLearned?.(sessionId);
-  }
-
-  async stop(): Promise<void> {
-    if (this.server) {
-      await new Promise<void>((resolve) => this.server!.close(() => resolve()));
-      this.server = null;
-    }
-    // Clean up sockets and registry entries.
-    try { unlinkSync(manifestByPpid(process.ppid)); } catch { /* ignore */ }
-    for (const sid of this.learnedSessionIds) {
-      try { unlinkSync(manifestBySession(sid)); } catch { /* ignore */ }
-    }
-    try { unlinkSync(manifestByCwdHash(process.cwd())); } catch { /* ignore */ }
-    if (!IS_WINDOWS) {
-      try { unlinkSync(this.socketPath); } catch { /* ignore */ }
-    }
-    for (const sock of this.connectedClients) {
-      try { sock.destroy(); } catch { /* ignore */ }
-    }
-    this.connectedClients.clear();
-  }
-
-  private handleClient(sock: Socket): void {
-    this.connectedClients.add(sock);
-    let buf = "";
-    sock.setEncoding("utf8");
-    sock.on("data", (chunk: string) => {
-      buf += chunk;
-      let idx;
-      while ((idx = buf.indexOf("\n")) !== -1) {
-        const line = buf.slice(0, idx).trim();
-        buf = buf.slice(idx + 1);
-        if (!line) continue;
-        this.dispatch(sock, line);
-      }
-    });
-    sock.on("close", () => {
-      this.connectedClients.delete(sock);
-    });
-    sock.on("error", () => {
-      this.connectedClients.delete(sock);
-    });
-  }
-
-  private async dispatch(sock: Socket, line: string): Promise<void> {
-    let msg: { id?: string; method?: string; params?: unknown };
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      // Malformed line, ignore.
-      return;
-    }
-    const id = msg.id;
-    const method = msg.method;
-    const params = msg.params;
-    if (typeof method !== "string") {
-      if (id != null) sock.write(JSON.stringify({ id, error: "missing method" }) + "\n");
-      return;
-    }
-    const handler = this.handlers.get(method);
-    if (!handler) {
-      if (id != null) sock.write(JSON.stringify({ id, error: `unknown method: ${method}` }) + "\n");
-      return;
-    }
-    try {
-      const result = await handler(params);
-      if (id != null) sock.write(JSON.stringify({ id, result }) + "\n");
-    } catch (e) {
-      if (id != null) sock.write(JSON.stringify({ id, error: String(e) }) + "\n");
-    }
-  }
-}
-
-// ---------- Client side ----------
-
-interface IpcClientOpts {
-  sessionId?: string;
-  ppid?: number;
-  cwdForFallback?: string;
-}
-
-function readManifest(p: string): SocketManifest | null {
-  if (!existsSync(p)) return null;
+  const ideal = join(socketsDir(), `s-${process.pid}.sock`);
+  if (Buffer.byteLength(ideal) <= MAX_SOCKET_PATH) return ideal;
+  // The data dir is too deep for a socket path. Use a private per-user
+  // directory under the temp dir instead.
+  let uid = "user";
   try {
-    const raw = readFileSync(p, "utf8");
-    const parsed = JSON.parse(raw) as SocketManifest;
-    if (typeof parsed.socket_path !== "string") return null;
-    return parsed;
+    uid = String(userInfo().uid);
   } catch {
-    return null;
+    // keep the placeholder
   }
+  const dir = join(tmpdir(), `rooms-${uid}`);
+  ensurePrivateDir(dir);
+  return join(dir, `s-${process.pid}.sock`);
 }
 
-function isAlive(pid: number): boolean {
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch (e: unknown) {
-    // ESRCH = no such process. EPERM = exists but we can't signal it (still alive).
+  } catch (e) {
+    // EPERM means the process exists but belongs to someone else.
     return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
-export function discoverSocketPath(opts: IpcClientOpts): string | null {
-  if (opts.sessionId) {
-    const m = readManifest(manifestBySession(opts.sessionId));
-    if (m && isAlive(m.mcp_pid)) return m.socket_path;
-  }
-  if (opts.ppid != null) {
-    const m = readManifest(manifestByPpid(opts.ppid));
-    if (m && isAlive(m.mcp_pid)) return m.socket_path;
-  }
-  if (opts.cwdForFallback) {
-    const m = readManifest(manifestByCwdHash(opts.cwdForFallback));
-    if (m && isAlive(m.mcp_pid)) return m.socket_path;
-  }
-  return null;
-}
-
-// Best-effort scan: if explicit lookups fail, walk the sockets directory and
-// return the first alive manifest. Useful when a slash command runs in a
-// new project subdir where cwd-hash does not match.
-export function discoverAnyAliveSocket(): string | null {
+function readManifest(path: string): SocketManifest | null {
   try {
-    const entries = readdirSync(socketsDir());
-    for (const e of entries) {
-      if (!e.endsWith(".json")) continue;
-      const m = readManifest(join(socketsDir(), e));
-      if (m && isAlive(m.mcp_pid)) return m.socket_path;
-    }
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<SocketManifest>;
+    if (typeof parsed.socket_path !== "string" || typeof parsed.server_pid !== "number") return null;
+    return {
+      socket_path: parsed.socket_path,
+      server_pid: parsed.server_pid,
+      parent_pid: typeof parsed.parent_pid === "number" ? parsed.parent_pid : 0,
+      started_at_ms: typeof parsed.started_at_ms === "number" ? parsed.started_at_ms : 0,
+      cwd: typeof parsed.cwd === "string" ? parsed.cwd : "",
+      version: typeof parsed.version === "string" ? parsed.version : "",
+    };
   } catch {
-    // ignore
+    return null;
   }
-  return null;
 }
 
-export class IpcClient {
-  private sock: Socket | null = null;
-  private inbox = new Map<string, (res: { result?: unknown; error?: string }) => void>();
-  private nextId = 1;
-  private buf = "";
-  private socketPath: string;
+function liveManifest(path: string): SocketManifest | null {
+  const m = readManifest(path);
+  return m && isProcessAlive(m.server_pid) ? m : null;
+}
 
-  constructor(socketPath: string) {
-    this.socketPath = socketPath;
+/** Delete registry files and sockets left behind by servers that are gone.
+ *  Called by each server at startup so the directory never grows. */
+export function sweepStaleManifests(): number {
+  let removed = 0;
+  let entries: string[];
+  try {
+    entries = readdirSync(socketsDir());
+  } catch {
+    return 0;
+  }
+  for (const name of entries) {
+    const full = join(socketsDir(), name);
+    if (name.endsWith(".json")) {
+      const m = readManifest(full);
+      if (!m || !isProcessAlive(m.server_pid)) {
+        try {
+          unlinkSync(full);
+          removed += 1;
+        } catch {
+          // someone else removed it first
+        }
+      }
+    } else if (name.endsWith(".sock")) {
+      const pid = Number(/^s-(\d+)\.sock$/.exec(name)?.[1]);
+      if (!isProcessAlive(pid)) {
+        try {
+          unlinkSync(full);
+          removed += 1;
+        } catch {
+          // already gone
+        }
+      }
+    }
+  }
+  return removed;
+}
+
+type Handler = (params: unknown) => unknown | Promise<unknown>;
+
+export class IpcServer {
+  private server: NetServer | null = null;
+  private readonly socketPath = chooseSocketPath();
+  private readonly handlers = new Map<string, Handler>();
+  private readonly sessions = new Set<string>();
+  private readonly clients = new Set<Socket>();
+  private readonly version: string;
+
+  constructor(opts: { version?: string } = {}) {
+    this.version = opts.version ?? "";
   }
 
-  async connect(timeoutMs = 1500): Promise<void> {
+  get path(): string {
+    return this.socketPath;
+  }
+
+  on<P = unknown, R = unknown>(method: string, handler: (params: P) => R | Promise<R>): void {
+    this.handlers.set(method, handler as Handler);
+  }
+
+  async start(): Promise<void> {
+    ensurePrivateDir(socketsDir());
+    sweepStaleManifests();
+    if (!IS_WINDOWS) {
+      try {
+        unlinkSync(this.socketPath);
+      } catch {
+        // no stale socket
+      }
+    }
     await new Promise<void>((resolve, reject) => {
-      const sock = createConnection(this.socketPath);
-      const onErr = (e: Error) => { sock.destroy(); reject(e); };
-      const t = setTimeout(() => onErr(new Error(`connect timeout ${this.socketPath}`)), timeoutMs);
-      sock.once("connect", () => {
-        clearTimeout(t);
-        sock.off("error", onErr);
-        sock.setEncoding("utf8");
-        sock.on("data", (chunk: string) => this.onData(chunk));
-        sock.on("close", () => { this.sock = null; });
-        this.sock = sock;
+      const server = createServer((sock) => this.handleClient(sock));
+      server.once("error", reject);
+      server.listen(this.socketPath, () => {
+        server.off("error", reject);
+        // A late error (for example the socket file being removed) must not
+        // take the whole MCP server down.
+        server.on("error", () => {});
         resolve();
       });
-      sock.once("error", onErr);
+      this.server = server;
     });
+    if (!IS_WINDOWS) {
+      try {
+        chmodSync(this.socketPath, 0o600);
+      } catch {
+        // best effort
+      }
+    }
+    this.writeManifest(pidManifestPath(process.ppid));
   }
 
-  close(): void {
-    if (this.sock) {
-      try { this.sock.destroy(); } catch { /* ignore */ }
-      this.sock = null;
+  private manifest(): SocketManifest {
+    return {
+      socket_path: this.socketPath,
+      server_pid: process.pid,
+      parent_pid: process.ppid,
+      started_at_ms: Date.now(),
+      cwd: process.cwd(),
+      version: this.version,
+    };
+  }
+
+  private writeManifest(path: string): void {
+    try {
+      writeFileSync(path, JSON.stringify(this.manifest(), null, 2), { encoding: "utf8", mode: 0o600 });
+    } catch {
+      // Discovery by ancestry still works without the by-session file.
     }
   }
 
-  private onData(chunk: string): void {
-    this.buf += chunk;
-    let idx;
-    while ((idx = this.buf.indexOf("\n")) !== -1) {
-      const line = this.buf.slice(0, idx).trim();
-      this.buf = this.buf.slice(idx + 1);
-      if (!line) continue;
+  /** Record that `sessionId` belongs to this server so later clients can find
+   *  it directly. */
+  bindSession(sessionId: string): void {
+    if (!isSafeId(sessionId)) return;
+    const path = sessionManifestPath(sessionId);
+    if (this.sessions.has(sessionId) && existsSync(path)) return;
+    this.sessions.add(sessionId);
+    this.writeManifest(path);
+  }
+
+  async stop(): Promise<void> {
+    const server = this.server;
+    this.server = null;
+    // Destroy clients first. server.close() only calls back once every
+    // connection has ended, so the other order can hang forever.
+    for (const sock of this.clients) {
       try {
-        const msg = JSON.parse(line) as { id?: string; result?: unknown; error?: string };
-        if (msg.id && this.inbox.has(msg.id)) {
-          const cb = this.inbox.get(msg.id)!;
-          this.inbox.delete(msg.id);
-          cb({ result: msg.result, error: msg.error });
-        }
+        sock.destroy();
       } catch {
-        // ignore malformed
+        // ignore
+      }
+    }
+    this.clients.clear();
+    if (server) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 500);
+        server.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    this.removeOwnedManifest(pidManifestPath(process.ppid));
+    for (const sid of this.sessions) {
+      try {
+        this.removeOwnedManifest(sessionManifestPath(sid));
+      } catch {
+        // invalid id, nothing to remove
+      }
+    }
+    if (!IS_WINDOWS) {
+      try {
+        unlinkSync(this.socketPath);
+      } catch {
+        // already gone
       }
     }
   }
 
-  call<R = unknown>(method: string, params?: unknown, timeoutMs = 3000): Promise<R> {
-    if (!this.sock) return Promise.reject(new Error("not connected"));
-    const id = String(this.nextId++);
-    const payload = JSON.stringify({ id, method, params }) + "\n";
-    return new Promise<R>((resolve, reject) => {
-      const t = setTimeout(() => {
-        this.inbox.delete(id);
-        reject(new Error(`rpc timeout: ${method}`));
-      }, timeoutMs);
-      this.inbox.set(id, ({ result, error }) => {
-        clearTimeout(t);
-        if (error) reject(new Error(error));
-        else resolve(result as R);
-      });
-      this.sock!.write(payload);
+  /** Only delete a registry file that still points at us. Another server may
+   *  have taken over the same key. */
+  private removeOwnedManifest(path: string): void {
+    const m = readManifest(path);
+    if (m && m.server_pid !== process.pid) return;
+    try {
+      unlinkSync(path);
+    } catch {
+      // already gone
+    }
+  }
+
+  private handleClient(sock: Socket): void {
+    this.clients.add(sock);
+    let buf = "";
+    sock.setEncoding("utf8");
+    sock.on("data", (chunk: string) => {
+      buf += chunk;
+      if (buf.length > MAX_LINE_BYTES) {
+        sock.destroy();
+        return;
+      }
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) void this.dispatch(sock, line);
+      }
     });
+    const drop = (): void => {
+      this.clients.delete(sock);
+    };
+    sock.on("close", drop);
+    sock.on("error", drop);
+  }
+
+  private async dispatch(sock: Socket, line: string): Promise<void> {
+    let msg: { id?: unknown; method?: unknown; params?: unknown };
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const id = typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null;
+    const reply = (body: Record<string, unknown>): void => {
+      if (id === null || sock.destroyed) return;
+      try {
+        sock.write(JSON.stringify({ id, ...body }) + "\n");
+      } catch {
+        // client went away
+      }
+    };
+    if (typeof msg.method !== "string") {
+      reply({ error: "missing method" });
+      return;
+    }
+    const handler = this.handlers.get(msg.method);
+    if (!handler) {
+      reply({ error: `unknown method: ${msg.method}` });
+      return;
+    }
+    try {
+      reply({ result: (await handler(msg.params)) ?? null });
+    } catch (e) {
+      reply({ error: e instanceof Error ? e.message : String(e) });
+    }
   }
 }
 
-// Convenience: discover, connect, call, close. For one-shot tools like
-// slash commands and hooks. Returns null when MCP is not reachable so
-// callers can fail open.
-export async function callOnce<R = unknown>(
+// ---------- client ----------
+
+/** pid -> parent pid for every process, from one `ps` call. Empty on Windows
+ *  or when ps is unavailable. */
+function processTable(): Map<number, number> {
+  const table = new Map<number, number>();
+  if (IS_WINDOWS) return table;
+  try {
+    const out = execFileSync("ps", ["-A", "-o", "pid=,ppid="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1000,
+    });
+    for (const line of out.split("\n")) {
+      const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+      if (m) table.set(Number(m[1]), Number(m[2]));
+    }
+  } catch {
+    // fall through with an empty table
+  }
+  return table;
+}
+
+/** Our ancestors, nearest first, starting with our parent. Costs one `ps`. */
+export function ancestorPids(start = process.ppid, maxDepth = 12): number[] {
+  const out: number[] = [];
+  if (Number.isInteger(start) && start > 1) out.push(start);
+  const table = processTable();
+  let cur = start;
+  for (let i = 0; i < maxDepth; i += 1) {
+    const parent = table.get(cur);
+    if (!parent || parent <= 1 || out.includes(parent)) break;
+    out.push(parent);
+    cur = parent;
+  }
+  return out;
+}
+
+export interface DiscoveryOpts {
+  sessionId?: string | null;
+}
+
+export interface Discovery {
+  manifest: SocketManifest;
+  via: "session" | "ancestor" | "only-server";
+}
+
+export function discoverServer(opts: DiscoveryOpts = {}): Discovery | null {
+  if (opts.sessionId && isSafeId(opts.sessionId)) {
+    const m = liveManifest(sessionManifestPath(opts.sessionId));
+    if (m) return { manifest: m, via: "session" };
+  }
+  // Cheap guesses first: our direct parent and the pid Claude Code advertises.
+  for (const pid of [process.ppid, Number(process.env.CLAUDE_PID)]) {
+    if (!Number.isInteger(pid) || pid <= 1) continue;
+    const m = liveManifest(pidManifestPath(pid));
+    if (m) return { manifest: m, via: "ancestor" };
+  }
+  for (const pid of ancestorPids()) {
+    const m = liveManifest(pidManifestPath(pid));
+    if (m) return { manifest: m, via: "ancestor" };
+  }
+  const live = listLiveServers();
+  if (live.length === 1) return { manifest: live[0], via: "only-server" };
+  return null;
+}
+
+/** Every live server, deduplicated by pid. Used by the last-resort discovery
+ *  path and by the doctor. */
+export function listLiveServers(): SocketManifest[] {
+  const byPid = new Map<number, SocketManifest>();
+  let entries: string[];
+  try {
+    entries = readdirSync(socketsDir());
+  } catch {
+    return [];
+  }
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    const m = liveManifest(join(socketsDir(), name));
+    if (m) byPid.set(m.server_pid, m);
+  }
+  return [...byPid.values()];
+}
+
+export class IpcError extends Error {}
+
+/** One request, one response, then close. Rejects on connect failure, timeout,
+ *  or a handler error. */
+export function requestOnSocket<R = unknown>(
+  socketPath: string,
   method: string,
   params: unknown,
-  discovery: IpcClientOpts,
-  timeoutMs = 1500
+  timeoutMs: number
+): Promise<R> {
+  return new Promise<R>((resolve, reject) => {
+    const sock = createConnection(socketPath);
+    let buf = "";
+    let settled = false;
+    const finish = (err: Error | null, value?: R): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      if (err) reject(err);
+      else resolve(value as R);
+    };
+    const timer = setTimeout(() => finish(new IpcError(`timeout after ${timeoutMs}ms: ${method}`)), timeoutMs);
+    sock.setEncoding("utf8");
+    sock.once("connect", () => {
+      sock.write(JSON.stringify({ id: "1", method, params }) + "\n");
+    });
+    sock.on("data", (chunk: string) => {
+      buf += chunk;
+      const idx = buf.indexOf("\n");
+      if (idx === -1) return;
+      try {
+        const msg = JSON.parse(buf.slice(0, idx)) as { result?: R; error?: string };
+        if (typeof msg.error === "string") finish(new IpcError(msg.error));
+        else finish(null, msg.result as R);
+      } catch {
+        finish(new IpcError("malformed response"));
+      }
+    });
+    sock.once("error", (e) => finish(e));
+    sock.once("close", () => finish(new IpcError("connection closed before a response")));
+  });
+}
+
+/** Discover the server and make one call. Returns null when no server can be
+ *  reached, so hooks can fail open. Handler errors also come back as null
+ *  unless `throwOnError` is set. */
+export async function callServer<R = unknown>(
+  method: string,
+  params: unknown,
+  opts: DiscoveryOpts & { timeoutMs?: number; throwOnError?: boolean } = {}
 ): Promise<R | null> {
-  const path = discoverSocketPath(discovery) ?? discoverAnyAliveSocket();
-  if (!path) return null;
-  const c = new IpcClient(path);
+  const found = discoverServer(opts);
+  if (!found) return null;
   try {
-    await c.connect(timeoutMs);
-    return await c.call<R>(method, params, timeoutMs);
-  } catch {
+    return await requestOnSocket<R>(found.manifest.socket_path, method, params, opts.timeoutMs ?? 2000);
+  } catch (e) {
+    if (opts.throwOnError && e instanceof IpcError) throw e;
     return null;
-  } finally {
-    c.close();
   }
 }
