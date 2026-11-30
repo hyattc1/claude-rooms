@@ -78,7 +78,8 @@ These look arbitrary and are not. Read the reason before changing one.
 - **Never compile teammate input to a regular expression.** Territory globs are matched by a single pass in `territory.ts`. A glob-to-regex library was the easiest way found to freeze every member's server.
 - **`git status` in the background must not take `index.lock`.** Every git call goes through `git()` in `repo.ts`, which passes `--no-optional-locks`.
 - **A skill's inline command that exits non-zero aborts the whole skill** and hides the message. The CLI exits 0 for every outcome when run with `--skill`.
-- **Never put `$ARGUMENTS` on a command line.** It is substituted as text before the shell runs, so a pasted room code carrying `$(...)` would execute. The join and take skills pass it on stdin through a quoted here-document.
+- **Never put `$ARGUMENTS` on a command line.** It is substituted as text before the shell runs, so a pasted room code carrying `$(...)` would execute. The join and take skills pass it on stdin through a quoted here-document. One gap remains: text containing a line equal to the here-document's terminator would end it early. That needs a multi-line paste into a slash command, and whether Claude Code passes newlines through is unverified.
+- **Do not make answering depend on already knowing the asker.** 2.0.1 only sent the document to peers it had a record of, to stop invented sender names from triggering full resends. Two groups that formed apart then never merged. Unknown senders are answered, rate-limited.
 - **The room code is a secret.** It stays out of everything that lands in a transcript or a bug report: injected context, tool results, the status bar, the doctor page. Only `/rooms:create`, `/rooms:join` and `/rooms:status` print it.
 - **`mcp.registerTool` descriptions and the session-start text are prompts.** Changing a word changes agent behavior. Keep them short and concrete.
 

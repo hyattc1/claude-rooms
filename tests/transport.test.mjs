@@ -196,6 +196,28 @@ test("a relay that refuses our events is dropped and replaced", async (t) => {
   assert.equal(refused.state, "closed");
 });
 
+test("a relay that connects but swallows everything is replaced", async (t) => {
+  const s = scope(t);
+  const mute = await s.relay({ mute: true });
+  const good = await s.relay();
+  const key = randomBytes(32);
+  let topic = "mute-0";
+  for (let i = 0; orderRelaysForTopic([mute.url, good.url], topic)[0] !== mute.url; i += 1) topic = `mute-${i}`;
+  const mk = (name) => {
+    const room = new Room({ roomCode: "x", peerId: `${name}-id`, name, lockTtlMs: 60_000 });
+    const bus = new NostrBus({ topic, relays: [mute.url, good.url], target: 1, silenceMs: 250 });
+    const sync = new RoomSync({ room, bus, topic, key, heartbeatMs: 150 });
+    sync.start();
+    return s.track({ room, bus, sync, stop: () => sync.stop() });
+  };
+  const a = mk("connor");
+  const b = mk("ryan");
+  await waitFor(() => sees(a, "ryan") && sees(b, "connor"), { timeoutMs: 15_000, intervalMs: 100, what: "peers to move off the silent relay" });
+  const silent = a.bus.status().relays.find((r) => r.url === mute.url);
+  assert.equal(silent.state, "closed");
+  assert.match(silent.last_error, /connects but does not answer/);
+});
+
 test("a relay restart is survived without losing state", async (t) => {
   const s = scope(t);
   const relay = await s.relay();

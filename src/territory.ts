@@ -26,12 +26,14 @@ const GLOB_CHARSET = /[^A-Za-z0-9._/*?@+=~-]+/g;
 
 type Token = { kind: "lit"; ch: string } | { kind: "one" } | { kind: "star" } | { kind: "globstar" } | { kind: "dirs" };
 
-/** Reduce a glob to its safe, canonical form, or "" if nothing is left. */
+/** Reduce a glob to its safe, canonical form, or "" if nothing is left. A
+ *  leading slash is kept: as in .gitignore it anchors the pattern to the
+ *  repository root. */
 export function normalizeGlob(raw: string): string {
   let g = raw.trim().replace(/\\/g, "/").replace(GLOB_CHARSET, "");
-  g = g.replace(/^(\.\/)+/, "").replace(/^\/+/, "").replace(/\/{2,}/g, "/").replace(/\*{3,}/g, "**");
+  g = g.replace(/^(\.\/)+/, "").replace(/\/{2,}/g, "/").replace(/\*{3,}/g, "**");
   if (g.length > MAX_GLOB_LENGTH) g = g.slice(0, MAX_GLOB_LENGTH);
-  return g;
+  return g === "/" ? "" : g;
 }
 
 function tokenize(glob: string): Token[] {
@@ -40,14 +42,20 @@ function tokenize(glob: string): Token[] {
   while (i < glob.length) {
     const ch = glob[i];
     if (ch === "*" && glob[i + 1] === "*") {
+      // "**" means "across directories" only when it is a whole path
+      // segment. Glued to other characters it is an ordinary "*".
       const atStart = i === 0 || glob[i - 1] === "/";
+      const atEnd = i + 2 === glob.length;
       const followedBySlash = glob[i + 2] === "/";
       if (atStart && followedBySlash) {
         // "**/" matches zero or more whole directories.
         tokens.push({ kind: "dirs" });
         i += 3;
-      } else {
+      } else if (atStart && atEnd) {
         tokens.push({ kind: "globstar" });
+        i += 2;
+      } else {
+        tokens.push({ kind: "star" });
         i += 2;
       }
     } else if (ch === "*") {
@@ -105,39 +113,66 @@ function matchTokens(tokens: Token[], s: string): boolean {
 
 const cache = new Map<string, (path: string) => boolean>();
 
+/** Every leading part of a path that names a directory, then the path
+ *  itself: "a/b/c.ts" gives "a", "a/b", "a/b/c.ts". */
+function prefixes(path: string): string[] {
+  const out: string[] = [];
+  for (let i = path.indexOf("/"); i !== -1; i = path.indexOf("/", i + 1)) out.push(path.slice(0, i));
+  out.push(path);
+  return out;
+}
+
 function compile(rawGlob: string): (path: string) => boolean {
   const hit = cache.get(rawGlob);
   if (hit) return hit;
-  const glob = normalizeGlob(rawGlob);
+  let glob = normalizeGlob(rawGlob);
   let fn: (path: string) => boolean;
   if (!glob) {
     fn = () => false;
   } else {
-    const hasWildcard = /[*?]/.test(glob);
-    const hasSlash = glob.replace(/\/+$/, "").includes("/");
-    if (!hasWildcard) {
-      // A bare path covers the file itself and everything beneath it. A bare
-      // name with no slash also matches that name as a directory or file at
-      // any depth, as .gitignore does.
-      const bare = glob.replace(/\/+$/, "");
-      fn = (path) => path === bare || path.startsWith(bare + "/") || (!hasSlash && (path.endsWith("/" + bare) || path.includes("/" + bare + "/")));
-    } else {
-      const pattern = glob.endsWith("/") ? glob + "**" : glob;
-      const tokens = tokenize(pattern);
-      // A pattern without a slash matches against the file name alone.
-      fn = hasSlash ? (path) => matchTokens(tokens, path) : (path) => matchTokens(tokens, path.slice(path.lastIndexOf("/") + 1));
-    }
+    // A leading slash, or a slash anywhere but the end, ties the pattern to
+    // the repository root. Without one it applies at any depth.
+    const anchored = glob.startsWith("/");
+    if (anchored) glob = glob.slice(1);
+    const dirOnly = glob.endsWith("/");
+    const core = glob.replace(/\/+$/, "");
+    const rooted = anchored || core.includes("/");
+    const tokens = tokenize(rooted ? core : `**/${core}`);
+    // As in .gitignore, a pattern that matches a directory covers everything
+    // inside it. So a path matches if it, or any directory above it, does. A
+    // pattern ending in a slash can only match a directory, never the file.
+    fn = (path) => {
+      const parts = prefixes(path);
+      const last = dirOnly ? parts.length - 1 : parts.length;
+      for (let i = 0; i < last; i += 1) {
+        if (matchTokens(tokens, parts[i])) return true;
+      }
+      return false;
+    };
   }
   if (cache.size > 500) cache.clear();
   cache.set(rawGlob, fn);
   return fn;
 }
 
+/** Results are remembered. The same files are checked against the same
+ *  claims on every hook and every status read. */
+const results = new Map<string, boolean>();
+
 export function globsMatch(path: string, globs: readonly string[]): boolean {
   const p = path.replace(/\\/g, "/");
-  if (p.length > 1024) return false;
+  // Bounds the work per call: path length, and directory depth, are capped.
+  if (p.length > 600 || p.split("/").length > 40) return false;
   for (const g of globs) {
-    if (typeof g === "string" && g && compile(g)(p)) return true;
+    if (typeof g !== "string" || !g) continue;
+    const memo = `${g}\n${p}`;
+    let hit = results.get(memo);
+    if (hit === undefined) {
+      hit = compile(g)(p);
+      if (results.size > 20_000) results.clear();
+      results.set(memo, hit);
+    }
+    if (hit) return true;
   }
   return false;
 }

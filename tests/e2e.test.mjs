@@ -193,11 +193,11 @@ test("two developers on two machines: create, join, block, release, leave", asyn
     { what: "ryan's edit to be denied" }
   );
   assert.equal(denied.code, 0, "a deny is JSON on stdout with exit 0, not an error exit");
-  assert.match(denied.json.hookSpecificOutput.permissionDecisionReason, /src\/auth\.ts is being edited by connor \(working on "refresh tokens", on branch main/);
+  assert.match(denied.json.hookSpecificOutput.permissionDecisionReason, /src\/auth\.ts is being edited by connor \(working on "refresh tokens", on branch "main"/);
 
   // Ryan's agent can see why, and what else is going on.
   const state = await ryan.tool("read_room_state");
-  assert.match(state, /connor \(online, agent working\) on main \(the same branch as you\)/);
+  assert.match(state, /connor \(online, agent working\) on "main" \(the same branch as you\)/);
   assert.match(state, /focus: "refresh tokens"/);
   assert.match(state, /src\/auth\.ts held by connor/);
   assert.match(await ryan.tool("check_files", { paths: ["src/auth.ts", "src/users.ts"] }), /src\/auth\.ts: being edited by connor[\s\S]*src\/users\.ts: free/);

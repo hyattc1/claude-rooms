@@ -154,7 +154,8 @@ function discoverServer(opts = {}) {
     return null;
   };
   if (claudePid !== null) {
-    return byPid(claudePid);
+    const hit = byPid(claudePid);
+    if (hit || !opts.walkAncestors || isProcessAlive(claudePid)) return hit;
   }
   const direct = byPid(process.ppid);
   if (direct || !opts.walkAncestors) return direct;
@@ -251,7 +252,8 @@ function readMembership(sessionId) {
       name: m.name,
       peer_id: m.peer_id,
       joined_at_ms: typeof m.joined_at_ms === "number" ? m.joined_at_ms : 0,
-      updated_at_ms: typeof m.updated_at_ms === "number" ? m.updated_at_ms : 0
+      updated_at_ms: typeof m.updated_at_ms === "number" ? m.updated_at_ms : 0,
+      ...typeof m.epoch === "number" && Number.isFinite(m.epoch) ? { epoch: m.epoch } : {}
     };
   } catch {
     return null;

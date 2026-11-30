@@ -46,6 +46,9 @@ const CHUNK_INTERVAL_MS = 60;
 const SEEN_NONCES_MAX = 4000;
 /** Bookkeeping per sender is bounded, whatever names show up. */
 const MAX_TRACKED_SENDERS = 64;
+/** At most one answer to a sender we have no record of in this long. */
+const STRANGER_REPLY_MIN_INTERVAL_MS = 5000;
+const DEFER_REPLY_MS = 1500;
 const CHUNK_PAYLOAD_BYTES = MAX_BLOB_BYTES - 400;
 const MAX_REASSEMBLY_BYTES = 4 * 1024 * 1024;
 const MAX_PARTIALS = 8;
@@ -63,6 +66,13 @@ export interface SyncOpts {
   key: Buffer;
   heartbeatMs?: number;
   now?: () => number;
+  /** The run id must exceed this. A resumed session passes the run id it
+   *  used last time, so that it is still newer if the clock has been set
+   *  back in between. Receivers ignore runs older than the newest they know. */
+  afterEpoch?: number;
+  /** Called once if the same identity turns out to be live in another,
+   *  newer process. */
+  onTwin?: () => void;
 }
 
 export interface SyncStatus {
@@ -88,6 +98,7 @@ export class RoomSync {
   private readonly key: Buffer;
   private readonly heartbeatMs: number;
   private readonly now: () => number;
+  private readonly onTwin: (() => void) | undefined;
 
   private started = false;
   private stopped = false;
@@ -106,10 +117,13 @@ export class RoomSync {
   private readonly latestPeerSvAt = new Map<string, number>();
   private readonly partials = new Map<string, Partial>();
   private chunkSeq = 0;
-  /** When this run started, and how many frames it has sent. */
-  private readonly epoch = Date.now();
+  /** This run's id (when it started, and always greater than the previous
+   *  run's), and how many frames it has sent. */
+  readonly epoch: number;
   private seq = 0;
   private readonly senders = new Map<string, { epoch: number; maxSeq: number; byeSeq: number }>();
+  private lastStrangerReplyMs = Number.NEGATIVE_INFINITY;
+  private twinReported = false;
   private readonly seenNonces = new Set<string>();
   private outbox: Uint8Array[] = [];
   private outboxTimer: NodeJS.Timeout | null = null;
@@ -136,6 +150,8 @@ export class RoomSync {
     this.bus = opts.bus;
     this.topic = opts.topic;
     this.key = opts.key;
+    this.epoch = Math.max(Date.now(), (opts.afterEpoch ?? 0) + 1);
+    this.onTwin = opts.onTwin;
     this.heartbeatMs = opts.heartbeatMs ?? HEARTBEAT_MS;
     this.now = opts.now ?? Date.now;
   }
@@ -367,7 +383,17 @@ export class RoomSync {
     const from = decoding.readVarString(dec);
     const epoch = decoding.readFloat64(dec);
     const seq = decoding.readVarUint(dec);
-    if (!from || from.length > 64 || from === this.room.peerId || !Number.isFinite(epoch)) return;
+    if (!from || from.length > 64 || !Number.isFinite(epoch)) return;
+    if (from === this.room.peerId) {
+      // Our own identity, from a newer run than ours: the same session is
+      // open in another process. Teammates follow the newest run and ignore
+      // the rest, so we would be invisible. Let the owner take a new identity.
+      if (epoch > this.epoch && !this.twinReported) {
+        this.twinReported = true;
+        this.onTwin?.();
+      }
+      return;
+    }
 
     this.framesReceived += 1;
     this.lastReceivedMs = this.now();
@@ -381,6 +407,9 @@ export class RoomSync {
       seen = { epoch, maxSeq: 0, byeSeq: 0 };
       this.senders.delete(from);
       this.senders.set(from, seen);
+      // A new run of this peer starts from nothing. What we sent the last
+      // one does not count against answering it promptly.
+      this.lastSyncReplyMs.delete(from);
       if (this.senders.size > MAX_TRACKED_SENDERS) this.forgetOldestSender();
     }
     const current = epoch === seen.epoch;
@@ -431,6 +460,7 @@ export class RoomSync {
       }
       case T_CHUNK: {
         if (depth > 0) return; // chunks never nest
+        if (this.replyTimers.size > 0) this.deferReplies();
         const id = decoding.readVarString(dec);
         const index = decoding.readVarUint(dec);
         const total = decoding.readVarUint(dec);
@@ -478,44 +508,63 @@ export class RoomSync {
    *  next STATE cancels the rest instead of everyone sending the same data. */
   private scheduleSyncReply(to: string): void {
     if (this.replyTimers.has(to)) return;
-    // Only someone with a record in the room gets the document sent to
-    // them. A newcomer publishes its record before it asks, so this costs a
-    // real peer nothing, and it stops a stream of made-up sender names from
-    // turning each one into a full copy of the document from every member.
-    // The exception is a peer that itself knows nobody yet: it has just
-    // joined, its document is tiny, and answering is how the others learn
-    // of it if its first announcement was lost.
-    if (!this.room.knowsActor(to) && this.room.actorCount() > 1) return;
-    const t = mono();
-    const since = t - (this.lastSyncReplyMs.get(to) ?? Number.NEGATIVE_INFINITY);
+    // A sender with no record in the room is answered too, but sparingly.
+    // It has to be answered: two groups that formed apart (one side asleep
+    // while the other joined) each know only their own members, and would
+    // otherwise never merge. It has to be sparing: a stream of made-up
+    // sender names must not turn each one into a full copy of the document
+    // from every member.
+    if (!this.room.knowsActor(to)) {
+      const t = mono();
+      if (t - this.lastStrangerReplyMs < STRANGER_REPLY_MIN_INTERVAL_MS) return;
+      this.lastStrangerReplyMs = t;
+    }
+    const since = mono() - (this.lastSyncReplyMs.get(to) ?? Number.NEGATIVE_INFINITY);
     const delay = Math.max(0, SYNC_REPLY_MIN_INTERVAL_MS - since) + Math.floor(Math.random() * 250);
+    this.armReply(to, delay);
+  }
+
+  private armReply(to: string, delay: number): void {
     const timer = setTimeout(() => {
       this.replyTimers.delete(to);
-      if (this.stopped) return;
-      const sv = this.latestPeerSv.get(to);
-      if (!sv) return;
-      // If the reply was held back by the rate limit, what we know of the
-      // peer is old, and it has probably caught up from ordinary updates
-      // since. Announce our state instead of resending data it may have: a
-      // peer that is still behind answers at once and gets a fresh diff.
-      if (performance.now() - (this.latestPeerSvAt.get(to) ?? 0) > STALE_PEER_STATE_MS) {
-        this.sendState(false, STATE_REQUEST_MIN_INTERVAL_MS);
-        return;
-      }
-      this.flushUpdates();
-      const diff = Y.encodeStateAsUpdate(this.room.doc, sv);
-      // An update that carries nothing is two zero bytes.
-      if (diff.length <= 2) return;
-      this.lastSyncReplyMs.set(to, mono());
-      this.send(
-        this.frame(T_SYNC, (enc) => {
-          encoding.writeVarString(enc, to);
-          encoding.writeVarUint8Array(enc, diff);
-        })
-      );
+      this.fireSyncReply(to);
     }, delay);
     timer.unref?.();
     this.replyTimers.set(to, timer);
+  }
+
+  /** Another member is in the middle of sending someone a large answer. Hold
+   *  ours back until it has landed, at which point ours is usually moot. */
+  private deferReplies(): void {
+    for (const [to, timer] of this.replyTimers) {
+      clearTimeout(timer);
+      this.armReply(to, DEFER_REPLY_MS + Math.floor(Math.random() * 250));
+    }
+  }
+
+  private fireSyncReply(to: string): void {
+    if (this.stopped) return;
+    const sv = this.latestPeerSv.get(to);
+    if (!sv) return;
+    // If the reply was held back, what we know of the peer is old, and it
+    // has probably caught up since. Announce our state instead of resending
+    // data it may have: a peer that is still behind answers at once and gets
+    // a fresh diff.
+    if (performance.now() - (this.latestPeerSvAt.get(to) ?? 0) > STALE_PEER_STATE_MS) {
+      this.sendState(false, STATE_REQUEST_MIN_INTERVAL_MS);
+      return;
+    }
+    this.flushUpdates();
+    const diff = Y.encodeStateAsUpdate(this.room.doc, sv);
+    // An update that carries nothing is two zero bytes.
+    if (diff.length <= 2) return;
+    this.lastSyncReplyMs.set(to, mono());
+    this.send(
+      this.frame(T_SYNC, (enc) => {
+        encoding.writeVarString(enc, to);
+        encoding.writeVarUint8Array(enc, diff);
+      })
+    );
   }
 
   private forgetOldestSender(): void {

@@ -435,8 +435,11 @@ export function discoverServer(opts: DiscoveryOpts = {}): Discovery | null {
   };
   if (claudePid !== null) {
     // We know exactly whose server we want. If it is not registered, it is
-    // not up yet, and any other server would be the wrong one.
-    return byPid(claudePid);
+    // not up yet, and any other server would be the wrong one. The one
+    // exception is a stale value: a shell that outlived the Claude Code
+    // which started it still carries that pid. Then it names nothing.
+    const hit = byPid(claudePid);
+    if (hit || !opts.walkAncestors || isProcessAlive(claudePid)) return hit;
   }
   const direct = byPid(process.ppid);
   if (direct || !opts.walkAncestors) return direct;

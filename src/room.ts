@@ -27,7 +27,7 @@ import * as Y from "yjs";
 import { appendAuditEntry } from "./audit.ts";
 import { Presence } from "./presence.ts";
 import { fileKey, splitFileKey, type GitSnapshot } from "./repo.ts";
-import { cleanBool, cleanInt, cleanList, cleanRelPath, cleanText, isRecord } from "./sanitize.ts";
+import { cleanBool, cleanDirtyPath, cleanInt, cleanList, cleanRelPath, cleanText, isRecord, refText } from "./sanitize.ts";
 import { scrubSecrets } from "./scrub.ts";
 import { globsMatch, normalizeGlob } from "./territory.ts";
 
@@ -62,6 +62,8 @@ const OFFLINE_VISIBLE_MS = 8 * 60 * 60 * 1000;
 /** Every peer sends a heartbeat every 20 seconds, so after this long a
  *  newcomer has heard from everyone who is really there. */
 export const PRESENCE_WARM_UP_MS = 45 * 1000;
+const LOCK_REFRESH_MIN_MS = 60_000;
+const LABEL_HOLD_MS = 10 * 60_000;
 const REASSERT_WINDOW_MS = 30_000;
 const REASSERT_MAX_PER_WINDOW = 4;
 export const DEFAULT_TERRITORY_TTL_MS = 2 * 60 * 60 * 1000;
@@ -209,13 +211,6 @@ export type AcquireResult = { ok: true; acquired: string[] } | { ok: false; held
 
 // ---------- validation of untrusted document content ----------
 
-/** Branch and repository names are shown to the agent outside quotes, so
- *  they must not be able to carry a sentence. Anything that is not a
- *  plausible ref character becomes a hyphen, which also removes spaces. */
-function refText(value: unknown, max: number): string {
-  return cleanText(value, max).replace(/[^A-Za-z0-9._/:@+=#~-]+/g, "-");
-}
-
 function readGit(raw: unknown): SharedGit | null {
   if (!isRecord(raw)) return null;
   const repo_id = refText(raw.repo_id, LIMITS.repo);
@@ -231,14 +226,6 @@ function readGit(raw: unknown): SharedGit | null {
     recent_commits: cleanList(raw.recent_commits, LIMITS.commits, (v) => cleanText(v, LIMITS.commit) || null),
     tree: cleanText(raw.tree, 32).replace(/[^a-f0-9]/g, ""),
   };
-}
-
-/** git reports an untracked directory as "dir/". Keep that trailing slash. */
-function cleanDirtyPath(v: unknown): string {
-  if (typeof v !== "string") return "";
-  const isDir = v.endsWith("/");
-  const p = cleanRelPath(isDir ? v.slice(0, -1) : v);
-  return p ? (isDir ? p + "/" : p) : "";
 }
 
 export function readActor(id: string, raw: unknown): ActorRecord | null {
@@ -695,8 +682,14 @@ export class Room {
   /** Write a hold of mine to the document and to the local record of what I
    *  hold. The local record is the source of truth for my own holds. */
   private hold(key: string, t: number, flags: { pending: boolean; claimed: boolean }): void {
-    this.locks.set(key, { by: this.peerId, at_ms: t, ttl_ms: this.lockTtlMs } satisfies LockEntry);
-    this.mine.set(key, { at_ms: t, touched: performance.now(), pending: flags.pending, claimed: flags.claimed });
+    // Every write to the document stays in its history. A file edited fifty
+    // times in a minute does not need fifty new timestamps: one a minute
+    // keeps the hold alive just as well.
+    const entry = readLock(this.locks.get(key));
+    const fresh = entry !== null && entry.by === this.peerId && entry.ttl_ms === this.lockTtlMs && t - entry.at_ms >= 0 && t - entry.at_ms < Math.min(LOCK_REFRESH_MIN_MS, this.lockTtlMs / 4);
+    const at = fresh ? entry.at_ms : t;
+    if (!fresh) this.locks.set(key, { by: this.peerId, at_ms: t, ttl_ms: this.lockTtlMs } satisfies LockEntry);
+    this.mine.set(key, { at_ms: at, touched: performance.now(), pending: flags.pending, claimed: flags.claimed });
   }
 
   /** Take or refresh locks on all `keys`, or none of them if a teammate holds
@@ -808,9 +801,14 @@ export class Room {
    *  holds that belong to the working tree the status was read from. */
   releaseCleanLocks(repoId: string, dirtyFiles: readonly string[], opts: { includePending?: boolean; asOf?: number; only?: (key: string) => boolean } = {}): string[] {
     const release: string[] = [];
+    // Holds in the document, plus holds only this process still remembers
+    // (cleared by teammates while we were unreachable, and due to be put
+    // back by the next sweep unless they turn out to be finished).
+    const keys = new Set<string>(this.mine.keys());
     for (const [key, raw] of this.locks) {
-      const entry = readLock(raw);
-      if (!entry || entry.by !== this.peerId) continue;
+      if (readLock(raw)?.by === this.peerId) keys.add(key);
+    }
+    for (const key of keys) {
       const parts = splitFileKey(key);
       if (parts.repoId !== repoId) continue;
       if (opts.only && !opts.only(key)) continue;
@@ -821,7 +819,12 @@ export class Room {
         if (dirty) mine.claimed = false;
         continue;
       }
-      if (mine?.pending && !opts.includePending) continue;
+      if (mine?.pending) {
+        if (!opts.includePending) continue;
+        // The turn is over, so whatever edit this was for is not in flight
+        // any more. From here on it is an ordinary hold.
+        mine.pending = false;
+      }
       if (!dirty) release.push(key);
     }
     this.releaseLocks(release);
@@ -966,8 +969,11 @@ export class Room {
     }
     // People who are here keep the plain name. A departed "connor" only gets
     // a number if a live one is using the name.
+    // "Here" includes a short absence, so two live people with one name do
+    // not swap labels each time one of them drops for a moment.
     const online = this.onlinePeerIds();
-    const gone = (r: ActorRecord): number => (online.has(r.id) ? 0 : 1);
+    const t = this.now();
+    const gone = (r: ActorRecord): number => (online.has(r.id) || (r.left_at_ms === 0 && t - (this.seenAt.get(r.id) ?? 0) < LABEL_HOLD_MS) ? 0 : 1);
     records.sort((a, b) => gone(a) - gone(b) || a.joined_at_ms - b.joined_at_ms || (a.id < b.id ? -1 : 1));
     const used = new Map<string, number>();
     const out = new Map<string, string>();
@@ -1070,7 +1076,7 @@ export class Room {
         for (const f of myGit.dirty_files) {
           if (f.endsWith("/")) continue;
           if (dirtyCovers(mate.git.dirty_files, f)) {
-            out.push({ kind: "dirty", repo_id: myGit.repo_id, path: f, teammate: mate.label, detail: mate.git.branch === myGit.branch ? "same branch" : `on ${mate.git.branch || "a detached head"}` });
+            out.push({ kind: "dirty", repo_id: myGit.repo_id, path: f, teammate: mate.label, detail: mate.git.branch === myGit.branch ? "same branch" : mate.git.branch ? `on branch "${mate.git.branch}"` : "on a detached head" });
           }
         }
       }

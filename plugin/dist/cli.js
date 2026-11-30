@@ -3881,6 +3881,7 @@ function startRelayServer(opts = {}) {
           send(["OK", id, false, "invalid: bad event"]);
           return;
         }
+        if (opts.mute) return;
         if (opts.rejectAll) {
           send(["OK", ev.id, false, opts.rejectAll]);
           return;
@@ -4071,7 +4072,8 @@ function discoverServer(opts = {}) {
     return null;
   };
   if (claudePid !== null) {
-    return byPid(claudePid);
+    const hit = byPid(claudePid);
+    if (hit || !opts.walkAncestors || isProcessAlive(claudePid)) return hit;
   }
   const direct = byPid(process.ppid);
   if (direct || !opts.walkAncestors) return direct;
@@ -4150,7 +4152,7 @@ async function callServer(method, params, opts = {}) {
 }
 
 // src/version.ts
-var VERSION = true ? "2.0.1" : "0.0.0-dev";
+var VERSION = true ? "2.0.2" : "0.0.0-dev";
 
 // src/cli.ts
 var ROOM_COMMANDS = /* @__PURE__ */ new Set(["create", "join", "leave", "status", "take", "say", "doctor", "statusline"]);

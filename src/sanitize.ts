@@ -60,3 +60,21 @@ export function shortenPath(path: string, max = 70): string {
   if (path.length <= max) return path;
   return "\u2026" + path.slice(path.length - max + 1);
 }
+
+/** Branch and repository names are shown to an agent next to free text, and
+ *  repository ids are part of every lock key. They are held to characters
+ *  that cannot form a sentence: anything else becomes a hyphen. The local
+ *  side applies this when it computes an id and the reading side applies it
+ *  again, so both always agree on the key. */
+export function refText(value: unknown, max: number): string {
+  return cleanText(value, max).replace(/[^A-Za-z0-9._/:@+=~-]+/g, "-");
+}
+
+/** A path as git reports it for an uncommitted entry. An untracked directory
+ *  ends in a slash, which is kept. */
+export function cleanDirtyPath(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const isDir = value.endsWith("/");
+  const p = cleanRelPath(isDir ? value.slice(0, -1) : value);
+  return p ? (isDir ? p + "/" : p) : "";
+}

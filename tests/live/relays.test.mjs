@@ -67,13 +67,12 @@ test("two sessions find each other and coordinate over the public relays", { ski
   const t2 = Date.now();
   write(a.repo, "src/a.ts", "changed\n");
   await a.session.handleHook({ event: "PreToolUse", session_id: a.sid, cwd: a.repo, tool_name: "Edit", file_paths: ["src/a.ts"] });
-  await waitFor(
-    async () => {
-      const out = await b.session.handleHook({ event: "PreToolUse", session_id: b.sid, cwd: b.repo, tool_name: "Edit", file_paths: ["src/a.ts"] });
-      return out?.hookSpecificOutput?.permissionDecision === "deny";
-    },
-    { timeoutMs: 15_000, intervalMs: 100, what: "the hold to cross the public relays" }
-  );
+  // Watch for the hold without touching it. Asking to edit in a loop would
+  // make ryan take the file himself on the first try, before connor's hold
+  // has had time to arrive, and the two would then race for it.
+  await waitFor(() => b.session.room.view().locks.some((l) => !l.mine && l.path === "src/a.ts"), { timeoutMs: 15_000, intervalMs: 25, what: "the hold to cross the public relays" });
+  const denied = await b.session.handleHook({ event: "PreToolUse", session_id: b.sid, cwd: b.repo, tool_name: "Edit", file_paths: ["src/a.ts"] });
+  assert.equal(denied?.hookSpecificOutput?.permissionDecision, "deny");
   console.log(`hold propagated in ${Date.now() - t2}ms`);
   const doctor = await a.session.handleCli({ command: "doctor", session_id: a.sid, cwd: a.repo });
   console.log(doctor.text.split("\n").filter((l) => /^\s+(ok|DOWN)/.test(l)).join("\n"));

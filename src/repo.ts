@@ -17,6 +17,8 @@ import { existsSync, realpathSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
+import { cleanDirtyPath, cleanRelPath, refText } from "./sanitize.ts";
+
 export interface RepoInfo {
   /** Absolute, symlink-resolved root of the working tree. */
   root: string;
@@ -136,6 +138,12 @@ export interface SharedFile {
   key: string;
 }
 
+/** Repository ids are part of every lock key and are shown to agents. */
+export const REPO_ID_MAX = 120;
+export function repoIdText(id: string): string {
+  return refText(id, REPO_ID_MAX);
+}
+
 export function fileKey(repoId: string, relPath: string): string {
   return `${repoId}#${relPath}`;
 }
@@ -182,13 +190,16 @@ export class RepoResolver {
     }
     const normalized = remote ? normalizeRemoteUrl(remote) : "";
     if (normalized) {
-      return { root, id: normalized.replace(/#/g, "_"), name: normalized.split("/").pop() || name };
+      // The same cleaning the reading side applies, so the id in a lock key
+      // and the id in a teammate's record are always the same string.
+      const id = repoIdText(normalized);
+      return { root, id, name: id.split("/").pop() || name };
     }
     const rootCommit = (await git(root, ["rev-list", "--max-parents=0", "--max-count=1", "HEAD"], 4000))?.trim();
     if (rootCommit && /^[0-9a-f]{7,64}$/.test(rootCommit)) {
       return { root, id: `commit:${rootCommit.slice(0, 16)}`, name };
     }
-    return { root, id: `dir:${name.toLowerCase().replace(/#/g, "_")}`, name };
+    return { root, id: repoIdText(`dir:${name.toLowerCase()}`), name };
   }
 
   /** Map an absolute or cwd-relative file path to its shared identity.
@@ -199,8 +210,11 @@ export class RepoResolver {
     if (!repo) return null;
     const rel = relative(repo.root, abs);
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
-    const path = rel.split(sep).join("/");
-    if (path === ".git" || path.startsWith(".git/")) return null;
+    // The shared form of the path. A name that cleaning would change (a
+    // control character, doubled spaces) is shared in its cleaned form, the
+    // same on every machine.
+    const path = cleanRelPath(rel.split(sep).join("/"));
+    if (!path || path === ".git" || path.startsWith(".git/")) return null;
     if (await this.isIgnored(repo, path)) return null;
     return { repo, path, key: fileKey(repo.id, path) };
   }
@@ -232,6 +246,8 @@ export class RepoResolver {
     const status = await git(repo.root, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"]);
     if (status === null) return null;
     const parsed = parseStatusV2(status);
+    // In the same shared form as lock keys, so the two can be compared.
+    parsed.files = parsed.files.map((f) => cleanDirtyPath(f)).filter(Boolean);
     let recent_commits: string[] = [];
     if (opts.commits && parsed.head) {
       const log = await git(repo.root, ["log", "-5", "--format=%s", "--no-color"]);
