@@ -1,6 +1,6 @@
 {
   "name": "claude-rooms-dev",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "private": true,
   "type": "module",
   "description": "Development workspace for the claude-rooms plugin. The installable plugin lives in ./plugin.",

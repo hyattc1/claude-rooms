@@ -274,6 +274,43 @@ test("lock: a take-over is kept until the taker has actually changed the file", 
   await w.close();
 });
 
+test("lock: a hold that only I remember is not put back once its file is committed", async () => {
+  const w = world({ lockTtlMs: 30 * 60_000 });
+  const [a, b] = await linked(w, "connor", "ryan");
+  a.room.tryAcquire([K("a.ts")]);
+  a.room.confirmEdit([K("a.ts")]);
+  await w.settle();
+  // Teammates cleared it while connor was unreachable.
+  w.hub.isolate(a.bus);
+  w.clock.t += 80_000;
+  b.room.sweep();
+  w.clock.t += 4 * 60_000;
+  b.room.sweep();
+  w.hub.isolate(a.bus, false);
+  await waitFor(() => a.room.myLockKeys().length === 0, { what: "connor to learn the hold was cleared" });
+  // Before his next sweep, connor commits the file.
+  a.room.releaseCleanLocks(REPO, [], { asOf: performance.now() });
+  a.room.sweep();
+  await w.settle();
+  b.room.presence.heard("connor-id");
+  assert.equal(b.room.tryAcquire([K("a.ts")]).ok, true, "a finished hold is not resurrected");
+  await w.close();
+});
+
+test("lock: at the end of a turn a hold stops being pending, so a later commit releases it", async () => {
+  const w = world();
+  const [a] = await linked(w, "connor", "ryan");
+  // First edit lands. A second edit to the same file is started and rejected.
+  a.room.tryAcquire([K("a.ts")]);
+  a.room.confirmEdit([K("a.ts")]);
+  a.room.tryAcquire([K("a.ts")]);
+  // The turn ends with the file still dirty.
+  assert.deepEqual(a.room.releaseCleanLocks(REPO, ["a.ts"], { includePending: true, asOf: performance.now() }), []);
+  // Later the user commits by hand. An ordinary poll must release it.
+  assert.deepEqual(a.room.releaseCleanLocks(REPO, [], { asOf: performance.now() }), [K("a.ts")]);
+  await w.close();
+});
+
 test("lock: only holds from the working tree a snapshot describes are judged by it", async () => {
   const w = world();
   const [a] = await linked(w, "connor", "ryan");
@@ -389,6 +426,25 @@ test("identity: people who left do not show as just gone, and do not steal the p
     assert.match(d.label, /^connor-\d$/);
   }
   void keeper;
+  await w.close();
+});
+
+test("identity: two live people with one name keep their labels through a brief drop", async () => {
+  const w = world();
+  const x = w.add("connor", { peerId: "x-first" });
+  w.clock.t += 1000;
+  const y = w.add("connor", { peerId: "y-second" });
+  const z = w.add("ryan");
+  await Promise.all([x, y, z].map((p) => p.sync.waitForPeer(2000)));
+  await w.settle();
+  const labels = () => Object.fromEntries(z.room.view().teammates.map((m) => [m.id, m.label]));
+  assert.deepEqual(labels(), { "x-first": "connor", "y-second": "connor-2" });
+  // The first connor drops for a minute and a half without leaving.
+  w.hub.isolate(x.bus);
+  w.clock.t += 90_000;
+  z.room.presence.heard("y-second");
+  assert.equal(z.room.isOnline("x-first"), false);
+  assert.deepEqual(labels(), { "x-first": "connor", "y-second": "connor-2" }, "nobody is renamed over a short absence");
   await w.close();
 });
 
@@ -772,6 +828,54 @@ test("sync: when several members could answer a newcomer, most stand down", asyn
   await waitFor(() => late.room.view().locks.length === 200, { what: "the newcomer to receive the room" });
   const big = w.hub.wire.slice(before).filter((blob) => blob.length > 4000).length;
   assert.ok(big <= 3, `${big} members each sent the newcomer the whole document`);
+  await w.close();
+});
+
+test("sync: two groups that formed apart merge when they can hear each other", async () => {
+  const w = world({ heartbeatMs: 300 });
+  // Anna and Carl use the room. Carl leaves, then Anna's laptop sleeps.
+  const anna = w.add("anna");
+  const carl = w.add("carl");
+  await Promise.all([anna.sync.waitForPeer(2000), carl.sync.waitForPeer(2000)]);
+  anna.room.tryAcquire([K("src/auth.ts")]);
+  anna.room.confirmEdit([K("src/auth.ts")]);
+  await w.settle();
+  carl.room.leave();
+  await carl.sync.stop();
+  await w.settle();
+  w.hub.isolate(anna.bus);
+  // Ben and Dana join while she is away. Neither side has a record of the other.
+  const ben = w.add("ben");
+  const dana = w.add("dana");
+  await Promise.all([ben.sync.waitForPeer(2000), dana.sync.waitForPeer(2000)]);
+  await w.settle();
+  assert.equal(ben.room.view().teammates.some((m) => m.name === "anna"), false);
+  // Anna wakes.
+  w.hub.isolate(anna.bus, false);
+  await waitFor(() => ben.room.view().teammates.some((m) => m.name === "anna" && m.online) && anna.room.view().teammates.some((m) => m.name === "ben" && m.online), { timeoutMs: 12_000, what: "the two halves of the room to merge" });
+  assert.equal(ben.room.tryAcquire([K("src/auth.ts")]).ok, false, "and anna's hold is honored by the people who joined while she was away");
+  await w.close();
+});
+
+test("sync: the same identity live in a newer process is reported once", async () => {
+  const w = world();
+  let reported = 0;
+  const { Room } = await import("../src/room.ts");
+  const mk = (afterEpoch) => {
+    const room = new Room({ roomCode: "x", peerId: "same-id", name: "connor", lockTtlMs: 60_000, warmUpMs: 0 });
+    const sync = new RoomSync({ room, bus: w.hub.bus("topic"), topic: "topic", key: w.key, heartbeatMs: 100, afterEpoch, onTwin: () => (reported += 1) });
+    sync.start();
+    return { room, sync };
+  };
+  const first = mk(0);
+  await sleep(30);
+  const second = mk(first.sync.epoch + 10);
+  assert.ok(second.sync.epoch > first.sync.epoch);
+  await waitFor(() => reported > 0, { what: "the older process to notice its twin" });
+  await sleep(400);
+  assert.equal(reported, 1, "only the older process reports, and only once");
+  await first.sync.stop();
+  await second.sync.stop();
   await w.close();
 });
 

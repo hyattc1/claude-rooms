@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.0.2
+
+Fixes from a second review, which re-ran the first review's reproductions against 2.0.1 and read the new code.
+
+### Fixed
+
+- **Two halves of a room that formed apart never merged** (a 2.0.1 regression). If one member's laptop slept while others joined, neither side had a record of the other, and 2.0.1 only answered members it had a record of. Members without a record are answered again, at most once every five seconds.
+- **A repository whose address contains characters such as `%20`** produced lock keys that the reading side then discarded, so holds blocked edits but were shown to nobody. Ids are cleaned once, where they are computed, and both sides agree. File names that cleaning would change (doubled spaces) are handled the same way.
+- **The same session resumed in a second terminal** made the first terminal invisible for good. It now notices and carries on under a new identity. A resumed session is also still recognized if the clock was set back since its last run.
+- **A hold taken at the start of a turn could be released by the previous turn's cleanup** if that ran late, while the edit was still waiting for approval.
+- A hold cleared while its owner was unreachable was put back even if the file had been committed in the meantime.
+- A hold whose second edit was rejected stayed pending, so a later commit by hand did not release it.
+- Declining an edit in `ask` mode hid a real collision on the same file for ten minutes.
+- Two live people with the same name swapped labels whenever one dropped for a moment.
+- With two sessions in one directory, a file the other window changed was reported as one "you have touched".
+- A rejoin within a second and a half of leaving waited that long for the room.
+- Running the CLI by hand from a shell that outlived its Claude Code session was refused.
+- A relay that accepted connections but silently swallowed every message was reconnected forever and never replaced. One of the default relays started doing exactly that, and has been removed from the list.
+
+### Changed
+
+- **Territory patterns follow `.gitignore` more closely.** A leading slash anchors to the repository root, a pattern that matches a directory covers its contents, `tests*/` matches directories at any depth, and `**` crosses directories only as a whole path segment.
+- Branch names are shown in quotes, like other text from teammates.
+- An unchanged hold is rewritten at most once a minute, which roughly halves how fast a busy room's document grows.
+- When one member is sending a newcomer a large answer, the others wait for it to land before deciding whether theirs is still needed.
+
 ## 2.0.1
 
 Fixes from an independent review of 2.0.0 and from more testing against the real Claude Code binary and the public relays. The wire format changed, so everyone in a room needs 2.0.1.

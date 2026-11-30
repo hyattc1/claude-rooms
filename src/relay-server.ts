@@ -72,7 +72,7 @@ export interface RelayServer {
   close(): Promise<void>;
 }
 
-export function startRelayServer(opts: { port?: number; host?: string; rejectAll?: string } = {}): Promise<RelayServer> {
+export function startRelayServer(opts: { port?: number; host?: string; rejectAll?: string; mute?: boolean } = {}): Promise<RelayServer> {
   const host = opts.host ?? "127.0.0.1";
   const subs = new Map<WebSocket, Map<string, Filter[]>>();
   let events = 0;
@@ -116,6 +116,8 @@ export function startRelayServer(opts: { port?: number; host?: string; rejectAll
           send(["OK", id, false, "invalid: bad event"]);
           return;
         }
+        // For tests: a relay that takes events and never reacts to them.
+        if (opts.mute) return;
         if (opts.rejectAll) {
           // For tests: behave like a relay with an allowlist.
           send(["OK", ev.id, false, opts.rejectAll]);

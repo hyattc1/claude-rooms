@@ -45,7 +45,6 @@ export const DEFAULT_RELAYS: readonly string[] = Object.freeze([
   "wss://relay.snort.social",
   "wss://nostr.data.haus",
   "wss://nostr.sathoarder.com",
-  "wss://relay.dwadziesciajeden.pl",
 ]);
 
 /** How many relays to hold open at once. */
@@ -65,6 +64,7 @@ const RELAY_SILENCE_MS = 25_000;
 /** A relay that refuses our events is left alone for this long, then tried
  *  again. Refusals are often a rate limit or a policy that changes. */
 const REFUSED_RETRY_MS = 10 * 60_000;
+const SILENCES_BEFORE_GIVING_UP = 2;
 const MAX_EVENT_CONTENT = 90_000;
 
 /** Order relays so every peer in a room prefers the same ones, while
@@ -108,6 +108,8 @@ class RelayConn {
   connectedSinceMs = 0;
   failures = 0;
   private refusalsInARow = 0;
+  /** Times in a row this relay went silent after we sent to it. */
+  private silences = 0;
   /** When we sent the oldest event this relay has not reacted to in any
    *  way, or 0 if it is up to date. */
   private waitingSince = 0;
@@ -241,6 +243,7 @@ class RelayConn {
         if (msg[2] === true) {
           this.accepted += 1;
           this.refusalsInARow = 0;
+          this.silences = 0;
         } else {
           this.rejected += 1;
           this.refusalsInARow += 1;
@@ -279,9 +282,21 @@ class RelayConn {
     // without knowing it. Measured in time, not in events: several events in
     // one burst is normal and proves nothing.
     const now = Date.now();
-    if (this.waitingSince > 0 && now - this.waitingSince > RELAY_SILENCE_MS) {
-      this.lastError = "no traffic from relay, reconnecting";
-      this.reconnect();
+    if (this.waitingSince > 0 && now - this.waitingSince > this.bus.silenceMs) {
+      this.waitingSince = 0;
+      this.silences += 1;
+      // Reconnecting fixes a dead socket. A relay that goes quiet again
+      // straight away is swallowing what we send, and is no use: step aside
+      // for a spare and try it again much later.
+      if (this.silences >= SILENCES_BEFORE_GIVING_UP) {
+        this.silences = 0;
+        this.lastError = "connects but does not answer";
+        this.park(REFUSED_RETRY_MS);
+        this.bus.relayRefused();
+      } else {
+        this.lastError = "no traffic from relay, reconnecting";
+        this.reconnect();
+      }
       return;
     }
     try {
@@ -365,12 +380,15 @@ export interface NostrBusOpts {
   relays?: readonly string[];
   /** How many to keep open. Defaults to TARGET_RELAYS, or all of a short list. */
   target?: number;
+  /** How long a relay may ignore us before it counts as dead. For tests. */
+  silenceMs?: number;
   WebSocketImpl?: WebSocketCtor;
 }
 
 export class NostrBus implements Bus {
   readonly topic: string;
   readonly WebSocketImpl: WebSocketCtor;
+  readonly silenceMs: number;
   private readonly candidates: string[];
   private readonly target: number;
   private readonly conns: RelayConn[] = [];
@@ -388,6 +406,7 @@ export class NostrBus implements Bus {
     this.candidates = orderRelaysForTopic(opts.relays && opts.relays.length > 0 ? opts.relays : DEFAULT_RELAYS, opts.topic);
     this.target = Math.max(1, Math.min(opts.target ?? TARGET_RELAYS, this.candidates.length));
     this.nextSpare = this.target;
+    this.silenceMs = opts.silenceMs ?? RELAY_SILENCE_MS;
     this.secretKey = schnorr.utils.randomPrivateKey();
     this.pubkey = Buffer.from(schnorr.getPublicKey(this.secretKey)).toString("hex");
   }

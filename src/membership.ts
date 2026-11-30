@@ -15,6 +15,8 @@ export interface Membership {
   joined_at_ms: number;
   /** Last time this session was seen active in the room. */
   updated_at_ms: number;
+  /** Run id this identity last used on the wire. See RoomSync.epoch. */
+  epoch?: number;
 }
 
 /** A session resumed after this long does not rejoin on its own. */
@@ -37,6 +39,7 @@ export function readMembership(sessionId: string): Membership | null {
       peer_id: m.peer_id,
       joined_at_ms: typeof m.joined_at_ms === "number" ? m.joined_at_ms : 0,
       updated_at_ms: typeof m.updated_at_ms === "number" ? m.updated_at_ms : 0,
+      ...(typeof m.epoch === "number" && Number.isFinite(m.epoch) ? { epoch: m.epoch } : {}),
     };
   } catch {
     return null;

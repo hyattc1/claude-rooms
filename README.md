@@ -32,7 +32,7 @@ Or in one step on Claude Code 2.1.275 or later:
 /plugin install rooms --marketplace hyattc1/claude-rooms
 ```
 
-Requirements: Node.js 22 or newer on your `PATH`, and git. Everyone in a room needs version 2 of the plugin.
+Requirements: Node.js 22 or newer on your `PATH`, and git. Everyone in a room needs version 2.0.1 or later: version 2.0.0 uses a different wire format, and the two will simply not see each other.
 
 ## Commands
 
@@ -66,7 +66,7 @@ The agent also has these tools:
 | `check_files` | Is anyone editing, or holding uncommitted changes to, these specific files? For use while planning. |
 | `update_my_focus` | One phrase describing the current task. |
 | `update_my_plan` | A plan summary and progress, for multi-step work. |
-| `claim_territory` / `release_territory` | Declare the area a task will touch, as globs. A signal, not a block. |
+| `claim_territory` / `release_territory` | Declare the area a task will touch, as `.gitignore`-style patterns. A signal, not a block. |
 | `send_room_note` | Post a note. Only when you ask it to. |
 
 When you are not in a room the plugin adds nothing to your context beyond the tool definitions, and every hook exits without output.
@@ -130,7 +130,7 @@ Before anything free-form leaves your machine (focus, plan, notes, commit subjec
 
 Each session's MCP server holds a small [Yjs](https://docs.yjs.dev) document for the room and syncs it over public [Nostr](https://github.com/nostr-protocol/nips) relays, used purely as a redundant message bus. They are ordinary WebSocket servers run by independent operators, with no account needed. This works from behind any NAT, from WSL2, and through firewalls that block UDP, because it is plain outbound TLS.
 
-Each room uses four relays chosen from a built-in list of eight, so every member picks the same ones. One relay in common is enough. A relay that is down, or that starts refusing messages, is replaced by the next on the list. Messages are small and infrequent: a heartbeat every 20 seconds per member, plus one message per change.
+Each room uses four relays chosen from a built-in list of seven, so every member picks the same ones. One relay in common is enough. A relay that is down, that starts refusing messages, or that goes quiet is replaced by the next on the list. Messages are small and infrequent: a heartbeat every 20 seconds per member, plus one message per change.
 
 The built-in relays are community infrastructure that owes this project nothing. They were chosen by a soak test (`node scripts/probe-relays.mjs`) and can change their policies at any time. If you depend on rooms daily, or do not want even encrypted metadata on public servers, run your own relay. One ships with the plugin:
 

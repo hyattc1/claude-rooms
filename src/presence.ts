@@ -4,6 +4,7 @@
 // the shared document, so a crashed peer can never be stuck "online".
 
 export const PRESENCE_TIMEOUT_MS = 75_000;
+const MAX_TRACKED_PEERS = 256;
 
 export class Presence {
   private readonly lastHeard = new Map<string, number>();
@@ -22,6 +23,18 @@ export class Presence {
   heard(peerId: string): void {
     if (!peerId || peerId === this.selfId) return;
     const wasOnline = this.isOnline(peerId);
+    // Bounded, whatever names turn up: forget the longest-silent first.
+    if (!this.lastHeard.has(peerId) && this.lastHeard.size >= MAX_TRACKED_PEERS) {
+      let oldest = "";
+      let oldestAt = Infinity;
+      for (const [peer, at] of this.lastHeard) {
+        if (at < oldestAt) {
+          oldest = peer;
+          oldestAt = at;
+        }
+      }
+      this.lastHeard.delete(oldest);
+    }
     this.lastHeard.set(peerId, this.now());
     if (!wasOnline) this.emit();
   }

@@ -39,7 +39,7 @@ function listPaths(paths: string[], max: number): string {
 /** How a teammate's checkout relates to mine. */
 function relation(me: ActorView, mate: ActorView): string {
   if (!mate.git) return "";
-  const branch = mate.git.branch || "detached head";
+  const branch = mate.git.branch ? q(mate.git.branch) : "a detached head";
   if (!me.git) return ` in ${mate.git.repo} on ${branch}`;
   if (me.git.repo_id !== mate.git.repo_id) return ` in ${mate.git.repo} on ${branch} (a different repository from yours)`;
   if (me.git.branch && me.git.branch === mate.git.branch) return ` on ${branch} (the same branch as you)`;

@@ -27,7 +27,11 @@ function myFiles(view: RoomView): Set<string> {
   const out = new Set<string>();
   const repo = view.me.git?.repo_id;
   if (!repo) return out;
-  for (const f of view.me.git?.dirty_files ?? []) out.add(`${repo}#${f}`);
+  // With another session in this very directory, an uncommitted file may be
+  // theirs. Only what this session edited itself counts as mine then.
+  const tree = view.me.git?.tree;
+  const shared = !!tree && view.teammates.some((m) => m.online && m.git?.tree === tree);
+  if (!shared) for (const f of view.me.git?.dirty_files ?? []) out.add(`${repo}#${f}`);
   for (const f of view.me.recent_files) out.add(`${f.repo_id}#${f.path}`);
   return out;
 }
@@ -40,7 +44,7 @@ export function diffViews(prev: RoomView | null, cur: RoomView): DigestItem[] {
 
   for (const mate of cur.teammates) {
     const was = before.get(mate.id);
-    const where = mate.git ? ` (${mate.git.repo} on ${mate.git.branch || "detached head"})` : "";
+    const where = mate.git ? ` (${mate.git.repo} on ${mate.git.branch ? q(mate.git.branch) : "a detached head"})` : "";
     if (mate.online && !was?.online) {
       items.push({ urgent: false, text: `${mate.label} joined the room${where}.` });
       if (mate.focus) items.push({ urgent: false, text: `${mate.label} is working on ${q(mate.focus)}.` });
@@ -53,7 +57,7 @@ export function diffViews(prev: RoomView | null, cur: RoomView): DigestItem[] {
     if (!mate.online || !was) continue;
     if (mate.focus && mate.focus !== was.focus) items.push({ urgent: false, text: `${mate.label} is now working on ${q(mate.focus)}.` });
     if (mate.git && was.git && mate.git.branch !== was.git.branch && mate.git.repo_id === was.git.repo_id) {
-      items.push({ urgent: false, text: `${mate.label} switched to branch ${mate.git.branch || "a detached head"}.` });
+      items.push({ urgent: false, text: `${mate.label} switched to ${mate.git.branch ? `branch ${q(mate.git.branch)}` : "a detached head"}.` });
     }
     if (mate.git && was.git && mate.git.head !== was.git.head && mate.git.branch === was.git.branch && mate.git.recent_commits[0] && mate.git.recent_commits[0] !== was.git.recent_commits[0]) {
       const sameBranch = cur.me.git?.repo_id === mate.git.repo_id && cur.me.git?.branch === mate.git.branch;
